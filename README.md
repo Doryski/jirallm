@@ -111,7 +111,7 @@ If a project key exists in more than one org and you didn't qualify it, you'll g
 Useful subcommands:
 
 ```bash
-jirallm orgs list                   # show orgs, projects, and token status
+jirallm orgs                        # show orgs, projects, and token status (same as `orgs list`)
 jirallm auth set --org acme         # replace stored token (per organization)
 jirallm auth rm  --org acme         # remove stored token
 ```
@@ -121,6 +121,7 @@ jirallm auth rm  --org acme         # remove stored token
 1. `--org` flag
 2. `org/` prefix on the issue key (e.g. `acme/PROJ-7`)
 3. Auto-resolved from the project prefix when only one configured org owns it
+4. The only configured org, when there is just one
 
 CLI flags (`--base-url`, `--output-dir`, `--fps`, …) override whatever the resolved config produces.
 
@@ -157,6 +158,8 @@ jirallm PROJ-7 --fields "key,status"       # bare list replaces the configured b
 ```
 
 Only `+name` / `-name` adjustments compose; a bare comma list or an explicit preset in the flag replaces the config base outright. Valid names are the friendly field names, their raw-ID aliases (`duedate`, `issuelinks`), and any configured custom-field key — anything else is rejected with an error. Friendly names and raw-ID aliases are matched case-insensitively on both the add and the drop side, so `--fields "+Epic"`, `--fields "+STORYPOINTS"` and `--fields "minimal,-Subtasks"` all resolve. Configured custom-field keys are the exception: they are matched exactly as configured, so `--fields Team` against a configured `team` key is still reported as unknown. An unknown name coming from the config block is reported as a warning and skipped, so a stale config never blocks an export. `description` is not one of those names here — `fetch` and `export` always carry it, rendered to Markdown — but it is an opt-in `--fields` name on `search`; see the table below.
+
+`fetch --fields` additionally accepts a custom field that is not configured, by its Jira display name or its `customfield_N` id, with no config entry needed: `jirallm fetch PROJ-7 --fields "+Story point estimate"` or `--fields "+customfield_10050"`. The names are resolved against the instance's field catalog (one `GET /rest/api/3/field`, read only when a token is not already known), the value type is inferred from the field's schema, and the field appears in the JSON under the name as typed. A display name shared by several fields is reported as ambiguous together with the matching ids. ADF textarea custom fields come back as Markdown strings in `fetch` and `search` rows.
 
 #### What each command can project
 
@@ -272,22 +275,40 @@ cat ./triage-bundle/proj-123/task.md | pbcopy
 
 ## For agents (CLI commands)
 
-Every command supports `--json` (and automatically switches to JSON when stdout is not a TTY), so they're safe to pipe into `jq` or feed back into an agent. Write commands echo what they created, so success can be confirmed from the command itself without a follow-up read. Every write command also supports `--dry-run`.
+Every command accepts `--json` (on `export`, `init`, `auth set`/`rm`/`status`, `orgs rm`, `orgs project rm` and `setup` it only formats errors as JSON), and read output is JSON automatically when stdout is not a TTY (`doctor`, `upgrade` and `worklog` included), so it can be fed straight back into an agent. Flags go **after** the command name (`jirallm fetch PROJ-123 --json`, not `jirallm --json fetch PROJ-123`): the root command only owns its own options. Write commands echo what they created, including a browser `url` (`fetch` returns one too), so success can be confirmed from the command itself without a follow-up read or a URL built by hand. Every write command also supports `--dry-run`.
+
+The org is taken from an `acme/` key prefix, `-o`, the issue or project key, or the only configured org, so `-o` is optional in most examples below. Commands that scope to a project accept `-P`.
+
+`--pick` replaces piping into `jq`. It takes comma-separated paths — `key`, `fields.labels`, `a.b`, `items[].key` (map over an array), `items[0].key` or `[0]` (one element by index) — and prints only those. A single path that resolves to a string prints it raw (like `jq -r`); anything else prints JSON; several paths print an object keyed by path; a missing path or an out-of-range index gives `null`. `--pick` implies JSON and is accepted by the read commands: `fetch`, `search`, `comment:ls`, `worklog:ls`, `project:meta`, the metadata lists (`issuetypes`, `components`, `versions`, `fields`, `linktypes`, `projects`), `users`, `me`, `boards`, `sprints`, `board:issues`, `watchers`, `transition` (including `--list`) and `orgs`.
+
+```bash
+jirallm fetch PROJ-123 --pick url
+jirallm search 'project = PROJ' --pick issues[].key
+jirallm comment:ls PROJ-123 --pick comments[].id
+jirallm fetch PROJ-123 --pick status,url          # several paths → an object
+```
+
+Metadata JSON (`issuetypes`, `components`, `versions`, `linktypes`, `projects`, `fields`) is slim by default: only the values you pass back to `create` / `edit` / `link`. Add `--raw` for the raw Jira objects. `project:meta` gathers everything `create` needs — issue types, components, versions, statuses, the sprint field and, with `-t <type>`, the required fields of that type — in one call.
 
 Discovery & search:
 
 ```bash
-jirallm me --org acme --json
-jirallm users someone@example.com --org acme --json | jq -r '.[0].accountId'
+jirallm me --json
+jirallm users someone@example.com --org acme --pick [0].accountId
 jirallm users "Jane Doe" --org acme --json
 jirallm users Jane --issue PROJ-123 --json   # only users assignable on that issue
-jirallm projects --org acme --json
+jirallm projects --json
 jirallm boards --org acme --project PROJ --json
-jirallm sprints 123 --org acme --state active --json
+jirallm sprints 123 --state active --json
+jirallm project:meta PROJ --json             # issue types, components, versions, statuses, sprint field
+jirallm project:meta PROJ -t Bug --pick requiredFields   # required create fields for one issue type
 jirallm issuetypes --org acme --project PROJ --json
+jirallm issuetypes --org acme --project PROJ --raw   # raw Jira objects instead of the slim shape
 jirallm versions --org acme --project PROJ --json   # valid names for --fix-versions / --affects-versions
-jirallm linktypes --org acme --json
+jirallm linktypes --json
 jirallm search 'assignee = currentUser() AND statusCategory != Done' --org acme --limit 25 --json
+jirallm search 'project = PROJ AND statusCategory != Done'   # org inferred from the PROJ key in the JQL
+jirallm search 'assignee = currentUser() ORDER BY updated DESC' -P PROJ   # → project = PROJ AND (…) ORDER BY updated DESC
 jirallm search 'project = PROJ' --org acme --fields default,+labels --json  # --fields shapes the JSON rows too (same vocabulary as `fetch`; `search` alone also accepts unmapped raw Jira field **IDs** such as customfield_10050 or environment — not display names like "Team")
 jirallm search 'project = PROJ' --org acme --fields customfield_10050 --json  # an ID outside jirallm's vocabulary is checked against /rest/api/3/field once and rejected if this instance has no such field (typos fail loudly instead of returning an empty column); run `jirallm fields` for custom-field IDs
 jirallm search 'parent in (PROJ-100, PROJ-200)' --org acme --json  # rows carry `parent` ({key, title, status, issueType, priority} — the last two omitted when Jira has none) by default; drop it with `--fields -parent`
@@ -298,9 +319,10 @@ jirallm search 'project = PROJ' --org acme --fields +description --description-f
 jirallm search 'project = PROJ' --org acme --fields minimal --json  # `subtasks` is not projectable by search: it is dropped with a warning here, and is an error when named explicitly — use `jirallm fetch <KEY> --with-subtasks`
 jirallm fetch PROJ-123 --json
 jirallm fetch PROJ-123 --fields all --json      # widen the field set (components, labels, custom fields, ...)
-jirallm fetch PROJ-123 --fields +priority --json  # +name adds to the current set, -name removes; fetch/export accept friendly names, their raw-ID aliases (duedate, issuelinks) and configured custom-field keys — anything else is an error
-jirallm fetch PROJ-123 --raw | jq '.fields.labels'  # complete, untransformed Jira field object
-jirallm fetch PROJ-123 --rendered | jq -r '.renderedFields.description'  # Jira-rendered HTML
+jirallm fetch PROJ-123 --fields +priority --json  # +name adds to the current set, -name removes; fetch/export accept friendly names, their raw-ID aliases (duedate, issuelinks) and configured custom-field keys; fetch also accepts any custom field by Jira display name or customfield_N id (no config needed) — anything else is an error
+jirallm fetch PROJ-123 --fields "+Story point estimate" --pick "Story point estimate"  # custom field by display name
+jirallm fetch PROJ-123 --raw --pick fields.labels  # complete, untransformed Jira field object
+jirallm fetch PROJ-123 --rendered --pick renderedFields.description  # Jira-rendered HTML
 jirallm fetch PROJ-123 --expand changelog,renderedFields  # pass arbitrary Jira expand params
 jirallm transition PROJ-123 --list --json
 ```
@@ -310,12 +332,20 @@ Mutations (all accept `--dry-run`):
 ```bash
 jirallm comment PROJ-123 --file ./summary.md
 jirallm comment:ls PROJ-123 --json
-jirallm comment:ls PROJ-123 --rendered | jq -r '.comments[].renderedBody'  # Jira-rendered HTML per comment
+jirallm comment:ls PROJ-123 --rendered --pick comments[].renderedBody  # Jira-rendered HTML per comment
 jirallm comment:edit PROJ-123 26215 --file ./fixed.md --attach after-proof.png
+jirallm comment:edit PROJ-123 26215 --text "Text only" --drop-media   # remove the embedded media too
 jirallm comment PROJ-123 --file ./summary.md --attach-images shot.png:"New config field"
-jirallm comment:rm PROJ-123 26215 --yes
-jirallm transition PROJ-123 --to "In Review"
+jirallm comment:rm PROJ-123 26215 --yes        # also deletes attachments only this comment embedded
+jirallm comment:rm PROJ-123 26215 --yes --keep-attachments
+jirallm transition PROJ-123 "In Review"
+jirallm transition PROJ-123 review                # unique whole-word match → "In Review"
+jirallm transition PROJ-123 --to "In Review"      # same as the positional form
+jirallm worklog PROJ-123 "1h 30m"
 jirallm worklog -f ./worklogs.json
+jirallm worklog:ls PROJ-123 --mine --json
+jirallm worklog:edit PROJ-123 10042 "2h" -d "Reviewed **PR #42**"
+jirallm worklog:rm PROJ-123 10042 --yes
 jirallm create --org acme --project PROJ --type Task --summary "Spike" --description-file ./spike.md
 jirallm edit PROJ-123 --summary "New title" --labels a,b --priority High --parent PROJ-1 --due 2026-08-01
 jirallm edit PROJ-123 --fix-versions 2.4.0 --affects-versions 2.3.1   # repeatable; replaces the existing set
@@ -328,10 +358,18 @@ jirallm assign PROJ-123 me
 jirallm link PROJ-1 "blocks" PROJ-2 --comment "blocked by infra work"
 jirallm link:rm 10042 --org acme
 jirallm attach PROJ-123 ./screenshot.png ./recording.mp4
-jirallm attach PROJ-123 ./screenshot.png --json | jq -r '.attachments[] | "\(.id) \(.filename)"'
+jirallm attach PROJ-123 ./screenshot.png --json   # attachments[] (id, filename, content URL) plus issueUrl
 jirallm attach:rm 99021 --org acme
 jirallm watchers PROJ-123 --add me
 ```
+
+Behaviour worth knowing before scripting these:
+
+- **Transitions** — the status is a positional (`transition KEY "In Review"`) or `--to`; giving both with different values is an error. Matching is case- and accent-insensitive and tries, in order, an exact target-status name, an exact transition name, a unique partial match of the target status, then a unique partial match of the transition name. A partial match needs at least 3 characters and matches whole words only (`testing` → `QA Testing`, `progress` → `In Progress`, but `valid` never matches `Invalid`), and it never picks a negated status — `Done` never matches `Not Done` (nor `No`/`Non`/`Never`/`Nie …`). Several transitions leading to the same status count as one match. An ambiguous or unknown status fails with the candidates and a did-you-mean. The JSON output reports the matched status as `to` and the text you typed as `requested`, plus `url`.
+- **Worklogs** — `worklog:ls` lists id, author, start, time spent, comment and `url` (`--mine` keeps your own); `worklog:edit KEY ID [duration]` changes the duration, `--started` and/or `-d` (at least one is required, the rest keeps its value); `worklog:rm KEY ID` shows the worklog and asks for confirmation (`--yes` is required without a TTY, `--dry-run` previews).
+- **Sprints** — `--sprint` on `create` / `edit` fails with an explicit message when the site has no Sprint field, and with a separate one when the field catalog could not be read. In the first case `--sprint none` is a no-op that prints a warning.
+- **Search scope** — `search -P PROJ` rewrites the JQL to `project = PROJ AND (<jql>) ORDER BY …`. Without `-o`, the org comes from `-P`, then from the project keys in the JQL, then from the only configured org; if none resolves it, the error quotes the JQL.
+- **Unknown commands** — a mistyped command such as `comment:add` fails with `Unknown command "comment:add". Did you mean "comment"?` instead of being read as an issue key.
 
 ### Sized media in comments and descriptions
 
@@ -351,7 +389,33 @@ jirallm create -o acme -t Bug -s "Crash" --description-file ./repro.md --attach-
 jirallm edit PROJ-123 --description-file ./updated.md --attach-images after.png:"After the fix"
 ```
 
-- Spec format: `file.png` or `file.png:"caption"` (captions may contain spaces and colons).
+- Spec format: `file.png`, `file.png:"caption"` or the unquoted `file.png:caption` the shell passes
+  after removing quotes (captions may contain spaces and colons). Every attachment path is checked
+  before anything is uploaded or created, so a typo in a path never leaves a half-created issue or
+  orphan uploads.
+- `comment:edit` keeps the media already embedded in the comment, appended after the new body in
+  their original order with their layout and width. A block is replaced instead when a new spec has
+  the same file name or caption, and `--drop-media` removes all of them.
+- **No orphaned attachments.** When `comment:edit` replaces or drops an embedded file, `comment:rm`
+  deletes a comment, or `edit --description`/`--description-file` replaces the description, the
+  attachments embedded in the old content are deleted once nothing on the issue (description or any
+  comment) embeds them any more. Attachments that were never embedded in the changed content are
+  never touched. `--keep-attachments` skips the cleanup. JSON output lists `deletedAttachments`,
+  `keptAttachments` (with a `reason`) and, when a deletion fails, `cleanupErrors` — the command still
+  succeeds because the content change already happened. With `--dry-run`, `comment:rm` lists the
+  exact `attachmentsToDelete`; `comment:edit` and `edit` list `attachmentsToCheck` (deleted unless the
+  new content still embeds them), since the rendered new content is only known after the write. If
+  saving the content fails after an upload, the files uploaded by that run are deleted again and the
+  original error is reported. A new upload is never left unreferenced: when `comment`,
+  `comment:edit`, `edit` or `create` uploads a file whose name already exists on the issue, the
+  oldest attachment of that name is reused (nothing uploaded) if its content is identical (compared
+  by size, then SHA-256); otherwise the file is uploaded as `<name>-<n>.<ext>` and embedded under that
+  name, because Jira resolves a file-name reference to the oldest attachment of that name. JSON
+  output adds `reusedAttachments` (`id`, `filename`) and `renamedUploads` (`from`, `to`, `id`) when
+  this happens. A rollback never deletes a reused attachment. `attach` always uploads as is.
+- Markdown lists render as nested wiki lists, including mixed bullet/numbered nesting; long bodies
+  split into several comments keep their indentation, and a media marker is never separated from its
+  file.
 - `--image-layout`: `center`, `align-start` (default), `align-end`, `wrap-left`, `wrap-right`,
   `wide`, `full-width`.
 - `--image-width`: percent of the container width, `1`–`100` (default `50`).

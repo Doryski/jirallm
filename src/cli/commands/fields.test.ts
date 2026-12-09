@@ -11,6 +11,7 @@ vi.mock('../../lib/config.js', async () => {
     ...actual,
     loadOrgProfile: loadOrgProfileMock,
     findOrgsByProjectKey: findOrgsByProjectKeyMock,
+    listOrgs: () => ['acme', 'other'],
   };
 });
 
@@ -75,27 +76,42 @@ describe('runFields (default)', () => {
     expect(listFieldsMock).toHaveBeenCalled();
   });
 
-  it('emits custom fields as JSON', async () => {
-    listFieldsMock.mockResolvedValue([
-      { id: 'customfield_10050', name: 'Severity', custom: true },
-      { id: 'summary', name: 'Summary', custom: false },
-    ]);
+  const severityRaw = {
+    id: 'customfield_10050',
+    name: 'Severity',
+    custom: true,
+    schema: { type: 'option', custom: 'com.atlassian.jira:select' },
+  };
+  const severitySlim = { id: 'customfield_10050', name: 'Severity', schemaType: 'option' };
+
+  it('emits slim custom fields as JSON', async () => {
+    listFieldsMock.mockResolvedValue([severityRaw, { id: 'summary', name: 'Summary', custom: false }]);
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runFields({ org: 'acme', json: true });
+    expect(JSON.parse(writes.join(''))).toEqual([severitySlim]);
+  });
+
+  it('emits the raw custom field objects with --raw', async () => {
+    listFieldsMock.mockResolvedValue([severityRaw, { id: 'summary', name: 'Summary', custom: false }]);
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runFields({ org: 'acme', json: true, raw: true });
+    expect(JSON.parse(writes.join(''))).toEqual([severityRaw]);
+  });
+
+  it('uses null schemaType when a field has no schema', async () => {
+    listFieldsMock.mockResolvedValue([{ id: 'customfield_1', name: 'Bare', custom: true }]);
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     await runFields({ org: 'acme', json: true });
     expect(JSON.parse(writes.join(''))).toEqual([
-      { id: 'customfield_10050', name: 'Severity', custom: true },
+      { id: 'customfield_1', name: 'Bare', schemaType: null },
     ]);
   });
 
   it('auto-switches to JSON on a non-TTY stdout even without --json', async () => {
-    listFieldsMock.mockResolvedValue([
-      { id: 'customfield_10050', name: 'Severity', custom: true },
-    ]);
+    listFieldsMock.mockResolvedValue([severityRaw]);
     Object.defineProperty(process.stdout, 'isTTY', { value: false, configurable: true });
     await runFields({ org: 'acme' });
-    expect(JSON.parse(writes.join(''))).toEqual([
-      { id: 'customfield_10050', name: 'Severity', custom: true },
-    ]);
+    expect(JSON.parse(writes.join(''))).toEqual([severitySlim]);
     expect(logs.join('\n')).toBe('');
   });
 });
@@ -119,6 +135,36 @@ describe('runFields (--type)', () => {
     expect(out).toContain('Severity [customfield_10050] (required)');
     expect(out).toContain('options: High, Low');
     expect(out).not.toContain('Summary');
+  });
+
+  const severityCreate = {
+    fieldId: 'customfield_10050',
+    name: 'Severity',
+    required: true,
+    schemaType: 'option',
+    allowedValues: ['High', 'Low'],
+  };
+  const labelsCreate = { fieldId: 'customfield_10060', name: 'Team', required: false, schemaType: 'string' };
+
+  it('emits slim create-screen custom fields as JSON with --type', async () => {
+    getCreateFieldsMock.mockResolvedValue([
+      severityCreate,
+      labelsCreate,
+      { fieldId: 'summary', name: 'Summary', required: true },
+    ]);
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runFields({ org: 'acme', type: 'Bug', json: true });
+    expect(JSON.parse(writes.join(''))).toEqual([
+      { fieldId: 'customfield_10050', name: 'Severity', schemaType: 'option', allowedValues: ['High', 'Low'], required: true },
+      { fieldId: 'customfield_10060', name: 'Team', schemaType: 'string', required: false },
+    ]);
+  });
+
+  it('emits the raw create-screen fields with --type --raw', async () => {
+    getCreateFieldsMock.mockResolvedValue([severityCreate, { fieldId: 'summary', name: 'Summary', required: true }]);
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runFields({ org: 'acme', type: 'Bug', json: true, raw: true });
+    expect(JSON.parse(writes.join(''))).toEqual([severityCreate]);
   });
 
   it('uses explicit --project override for createmeta', async () => {

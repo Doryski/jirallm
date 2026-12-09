@@ -1,11 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const listOrgsMock = vi.hoisted(() => vi.fn(() => ['acme', 'other']));
+const loadOrgProfileMock = vi.hoisted(() =>
+  vi.fn(async () => ({ config: { baseUrl: 'https://x', userEmail: 'u@x' }, apiToken: 'tok' }))
+);
 vi.mock('../../lib/config.js', () => ({
   loadProfile: vi.fn(async () => ({
     config: { baseUrl: 'https://x', userEmail: 'u@x', projectKey: 'PROJ' },
     apiToken: 'tok',
   })),
+  loadOrgProfile: loadOrgProfileMock,
   findOrgsByProjectKey: vi.fn(() => ['solo']),
+  listOrgs: listOrgsMock,
 }));
 
 const linkIssuesMock = vi.fn();
@@ -93,6 +99,8 @@ describe('runLink', () => {
       type: 'Blocks',
       inwardIssue: 'PROJ-1',
       outwardIssue: 'PROJ-2',
+      inwardUrl: 'https://x/browse/PROJ-1',
+      outwardUrl: 'https://x/browse/PROJ-2',
       comment: undefined,
     });
   });
@@ -116,6 +124,8 @@ describe('runLink', () => {
       inwardIssue: 'PROJ-1',
       outwardIssue: 'PROJ-2',
       type: 'Blocks',
+      inwardUrl: 'https://x/browse/PROJ-1',
+      outwardUrl: 'https://x/browse/PROJ-2',
     });
   });
 });
@@ -278,12 +288,26 @@ describe('runLinkRemove', () => {
     expect(out).toContain('?  relates to → PROJ-9');
   });
 
-  it('throws when removing by bare id without --org', async () => {
+  it('throws when removing by bare id without --org and several orgs are configured', async () => {
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     await expect(runLinkRemove({ linkId: '10042' })).rejects.toThrow(
-      /Pass --org \(-o\) to remove a link by id/
+      /several orgs are configured/
     );
     expect(removeIssueLinkMock).not.toHaveBeenCalled();
+  });
+
+  it('removes by bare id with the only configured org when --org is omitted', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    listOrgsMock.mockReturnValueOnce(['solo']);
+    await runLinkRemove({ linkId: '10042' });
+    expect(loadOrgProfileMock).toHaveBeenCalledWith({ org: 'solo' });
+    expect(removeIssueLinkMock).toHaveBeenCalledWith('10042');
+  });
+
+  it('removes by bare id with --org even when the org has several projects', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runLinkRemove({ linkId: '10042', org: 'acme' });
+    expect(loadOrgProfileMock).toHaveBeenCalledWith({ org: 'acme' });
   });
 
   it('prints a human-readable confirmation when removing a bare id without --json', async () => {
@@ -324,6 +348,8 @@ describe('runLink human-readable output', () => {
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     await runLink({ inwardKey: 'PROJ-1', outwardKey: 'PROJ-2', type: 'Blocks' });
     expect(logs.join('\n')).toContain('✓ Linked PROJ-1 -[Blocks]-> PROJ-2');
+    expect(logs).toContain('  https://x/browse/PROJ-1');
+    expect(logs).toContain('  https://x/browse/PROJ-2');
   });
 
   it('prints a dry-run preview line without --json', async () => {

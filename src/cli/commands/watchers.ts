@@ -12,6 +12,7 @@ export type WatchersOptions = {
   org?: string;
   dryRun?: boolean;
   json?: boolean;
+  pick?: string;
 };
 
 export async function runWatchers(opts: WatchersOptions): Promise<void> {
@@ -47,7 +48,7 @@ export async function runWatchers(opts: WatchersOptions): Promise<void> {
 
   const watchers = await client.listWatchers(parsed.key);
   if (shouldOutputJson(opts)) {
-    printJson({ org, issueKey: parsed.key, watchers });
+    printJson({ org, issueKey: parsed.key, watchers }, opts);
     return;
   }
   if (watchers.length === 0) {

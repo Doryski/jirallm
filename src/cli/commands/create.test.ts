@@ -12,6 +12,11 @@ vi.mock('../../lib/config.js', async () => {
   };
 });
 
+const resolveOrgMock = vi.fn();
+vi.mock('../resolveOrg.js', () => ({
+  resolveOrg: (...args: unknown[]) => resolveOrgMock(...args),
+}));
+
 const resolveAccountIdMock = vi.fn();
 vi.mock('../resolveUser.js', () => ({
   resolveAccountId: (...args: unknown[]) => resolveAccountIdMock(...args),
@@ -20,6 +25,8 @@ vi.mock('../resolveUser.js', () => ({
 const createIssueMock = vi.fn();
 const editIssueMock = vi.fn();
 const uploadAttachmentMock = vi.fn();
+const fetchIssueAttachmentsMock = vi.fn(async () => [] as Array<Record<string, unknown>>);
+const hashAttachmentMock = vi.fn();
 const getIssueDescriptionAdfMock = vi.fn();
 const updateIssueDescriptionAdfMock = vi.fn();
 const getCreateFieldsMock = vi.fn();
@@ -27,11 +34,16 @@ const detectSprintFieldIdMock = vi.fn();
 const listBoardsMock = vi.fn();
 const listSprintsMock = vi.fn();
 const findBoardByNameMock = vi.fn();
+const listFieldsMock = vi.fn();
+const deleteAttachmentMock = vi.fn();
 vi.mock('../../lib/jiraClient.js', () => ({
   JiraClient: class {
+    deleteAttachment = deleteAttachmentMock;
     createIssue = createIssueMock;
     editIssue = editIssueMock;
     uploadAttachment = uploadAttachmentMock;
+    fetchIssueAttachments = fetchIssueAttachmentsMock;
+    hashAttachment = hashAttachmentMock;
     getIssueDescriptionAdf = getIssueDescriptionAdfMock;
     updateIssueDescriptionAdf = updateIssueDescriptionAdfMock;
     getCreateFields = getCreateFieldsMock;
@@ -39,6 +51,7 @@ vi.mock('../../lib/jiraClient.js', () => ({
     listBoards = listBoardsMock;
     listSprints = listSprintsMock;
     findBoardByName = findBoardByNameMock;
+    listFields = listFieldsMock;
   },
 }));
 
@@ -75,6 +88,8 @@ beforeEach(async () => {
   ]);
   getIssueDescriptionAdfMock.mockReset();
   updateIssueDescriptionAdfMock.mockReset();
+  deleteAttachmentMock.mockReset();
+  deleteAttachmentMock.mockResolvedValue(undefined);
   getCreateFieldsMock.mockReset();
   getCreateFieldsMock.mockResolvedValue([
     { fieldId: 'customfield_10050', name: 'Severity', required: false },
@@ -99,6 +114,12 @@ beforeEach(async () => {
     isLast: true,
   });
   findBoardByNameMock.mockReset();
+  listFieldsMock.mockReset();
+  listFieldsMock.mockResolvedValue([{ id: 'summary', name: 'Summary', custom: false }]);
+  resolveOrgMock.mockReset();
+  resolveOrgMock.mockImplementation(
+    (_parsed: unknown, flagOrg: string | undefined) => flagOrg ?? 'acme'
+  );
   loadOrgProfileMock.mockReset();
   loadOrgProfileMock.mockImplementation(async () => singleProjectProfile());
   resolveAccountIdMock.mockReset();
@@ -177,7 +198,21 @@ describe('runCreate', () => {
       id: '100',
       key: 'PROJ-99',
       self: 'https://x',
+      url: 'https://x/browse/PROJ-99',
     });
+  });
+
+  it('prints the browser URL after the created key', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runCreate({ org: 'acme', type: 'Task', summary: 's' });
+    expect(logs).toContain('  https://x/browse/PROJ-99');
+  });
+
+  it('resolves the org through resolveOrg with the --project key', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runCreate({ projectKey: 'PROJ', type: 'Task', summary: 's' });
+    expect(resolveOrgMock).toHaveBeenCalledWith(undefined, undefined, 'PROJ');
+    expect(loadOrgProfileMock).toHaveBeenCalledWith({ org: 'acme' });
   });
 
   it('passes undefined description when neither flag provided', async () => {
@@ -253,6 +288,23 @@ describe('runCreate', () => {
       customfield_10050: { value: 'High' },
       customfield_10020: 42,
     });
+  });
+
+  it('fails with the no-Sprint-field message on a site without sprints', async () => {
+    detectSprintFieldIdMock.mockResolvedValue(undefined);
+    await expect(
+      runCreate({ org: 'acme', type: 'Story', summary: 's', sprint: '42' })
+    ).rejects.toThrow(/has no Sprint field/);
+    expect(createIssueMock).not.toHaveBeenCalled();
+  });
+
+  it('dry-runs --sprint none on a site without sprints, warning instead of failing', async () => {
+    detectSprintFieldIdMock.mockResolvedValue(undefined);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runCreate({ org: 'acme', type: 'Story', summary: 's', sprint: 'none', dryRun: true, json: true });
+    expect(warn).toHaveBeenCalledWith('Warning: --sprint none ignored: this Jira site has no Sprint field');
+    expect(JSON.parse(writes.join('')).input.customFields).toBeUndefined();
   });
 
   it('surfaces shaped customFields/components in --dry-run output', async () => {
@@ -354,20 +406,66 @@ describe('runCreate', () => {
       ],
     });
 
+    const repro = join(tmp, 'repro.png');
+    await writeFile(repro, 'png');
+
     await runCreate({
       org: 'acme',
       type: 'Bug',
       summary: 's',
       description: 'repro steps',
-      attachImages: ['/tmp/repro.png:"Stack trace"'],
+      attachImages: [`${repro}:"Stack trace"`],
     });
 
-    expect(uploadAttachmentMock).toHaveBeenCalledWith('PROJ-99', '/tmp/repro.png');
+    expect(uploadAttachmentMock).toHaveBeenCalledWith('PROJ-99', repro);
     expect(editIssueMock.mock.calls[0][1].descriptionMarkdown).toContain('⟦jirallm-media-0⟧');
     const [issueKey, adf] = updateIssueDescriptionAdfMock.mock.calls[0];
     expect(issueKey).toBe('PROJ-99');
     expect(adf.content[0].type).toBe('mediaSingle');
     expect(adf.content[1].content[0].marks).toEqual([{ type: 'em' }]);
+  });
+
+  it('does not call createIssue when a media path is missing', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await expect(
+      runCreate({
+        org: 'acme',
+        type: 'Bug',
+        summary: 's',
+        attachMedia: [join(tmp, 'missing.webm')],
+      })
+    ).rejects.toThrow(/missing\.webm/);
+    expect(createIssueMock).not.toHaveBeenCalled();
+    expect(uploadAttachmentMock).not.toHaveBeenCalled();
+  });
+
+  it('uploads nothing and rolls back nothing when createIssue fails', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    createIssueMock.mockRejectedValue(new Error('create boom'));
+    const repro = join(tmp, 'repro.png');
+    await writeFile(repro, 'png');
+
+    await expect(
+      runCreate({ org: 'acme', type: 'Bug', summary: 's', attachImages: [repro] })
+    ).rejects.toThrow('create boom');
+
+    expect(uploadAttachmentMock).not.toHaveBeenCalled();
+    expect(deleteAttachmentMock).not.toHaveBeenCalled();
+  });
+
+  it('deletes the uploads and rethrows when saving the description with the embeds fails', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    editIssueMock.mockRejectedValue(new Error('description boom'));
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const repro = join(tmp, 'repro.png');
+    await writeFile(repro, 'png');
+
+    await expect(
+      runCreate({ org: 'acme', type: 'Bug', summary: 's', description: 'd', attachImages: [repro] })
+    ).rejects.toThrow('description boom');
+
+    expect(deleteAttachmentMock).toHaveBeenCalledWith(`id-${repro}`);
+    expect(stderr.mock.calls.flat().join(' ')).toContain('Rolled back 1 uploaded attachment(s)');
   });
 
   it('leaves the create flow untouched when no files are attached', async () => {

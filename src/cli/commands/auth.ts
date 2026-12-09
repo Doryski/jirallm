@@ -1,6 +1,7 @@
 import { intro, outro, password, confirm, isCancel, cancel } from '@clack/prompts';
 import { setToken, removeToken, hasStoredToken, getTokenSource } from '../../lib/credentials.js';
 import { listOrgs, readConfig } from '../../lib/config.js';
+import { printJson, shouldOutputJson, type JsonOutputFlags } from '../jsonOutput.js';
 
 function ensureOrg(name: string): void {
   const orgs = listOrgs();
@@ -54,20 +55,33 @@ export async function runAuthRm(orgName: string, opts: { yes?: boolean } = {}): 
   else console.log(`No stored token for "${orgName}" (nothing to remove).`);
 }
 
-export async function runAuthList(): Promise<void> {
+async function collectOrgTokens() {
   const raw = readConfig();
-  const orgs = Object.keys(raw.orgs ?? {});
+  return Promise.all(
+    Object.keys(raw.orgs ?? {}).map(async (name) => ({
+      name,
+      baseUrl: raw.orgs?.[name]?.base_url ?? '',
+      tokenStored: await hasStoredToken(name),
+    }))
+  );
+}
+
+type OrgToken = Awaited<ReturnType<typeof collectOrgTokens>>[number];
+
+const formatOrgToken = ({ name, baseUrl, tokenStored }: OrgToken) =>
+  `  ${name}  ${baseUrl}  token: ${tokenStored ? 'stored' : 'missing'}`;
+
+export async function runAuthList(flags: JsonOutputFlags = {}): Promise<void> {
+  const orgs = await collectOrgTokens();
+  if (shouldOutputJson(flags)) {
+    printJson({ orgs });
+    return;
+  }
   if (orgs.length === 0) {
     console.log('No organizations configured. Run `jirallm init`.');
     return;
   }
-
-  for (const name of orgs) {
-    const baseUrl = raw.orgs?.[name]?.base_url ?? '';
-    const stored = await hasStoredToken(name);
-    const tokenLabel = stored ? 'token: stored' : 'token: missing';
-    console.log(`  ${name}  ${baseUrl}  ${tokenLabel}`);
-  }
+  for (const org of orgs) console.log(formatOrgToken(org));
 }
 
 export async function runAuthStatus(orgName: string): Promise<void> {

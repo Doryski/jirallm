@@ -1,20 +1,27 @@
 import { readFile } from 'node:fs/promises';
 import { loadOrgProfile, resolveOptionalProjectKey } from '../../lib/config.js';
 import { JiraClient } from '../../lib/jiraClient.js';
+import { issueUrl } from '../../lib/browseUrl.js';
 import type { JiraCreateField } from '../../lib/jiraClient.js';
 import { findFieldsOffCreateScreen, parseFieldFlags } from '../../lib/customFieldWrite.js';
 import { withResolvedSprint } from '../../lib/sprintWrite.js';
 import type { CustomFieldDefs } from '../../lib/exportFields.js';
+import { resolveOrg } from '../resolveOrg.js';
 import { resolveAccountId } from '../resolveUser.js';
 import { normalizeNameList } from '../nameList.js';
 import { assertVersionsSettable, nonEmptyOrUndefined } from '../versionScreen.js';
 import { printJson, shouldOutputJson } from '../jsonOutput.js';
 import {
+  assertAttachOptionsExist,
   embedDescriptionImages,
   prepareAttachments,
   previewMedia,
+  printReuse,
+  reportWarnings,
   resolveMediaLayout,
+  reuseJson,
 } from '../attachEmbeds.js';
+import { withUploadRollback } from '../attachmentCleanup.js';
 
 export type CreateOptions = {
   org?: string;
@@ -49,8 +56,10 @@ function once<T>(load: () => Promise<T>): () => Promise<T> {
 }
 
 export async function runCreate(opts: CreateOptions): Promise<void> {
-  const profile = await loadOrgProfile({ org: opts.org });
+  const org = resolveOrg(undefined, opts.org, opts.projectKey);
+  const profile = await loadOrgProfile({ org });
   resolveMediaLayout(opts);
+  assertAttachOptionsExist(opts);
 
   let descriptionMarkdown: string | undefined;
   if (opts.descriptionFile) {
@@ -74,11 +83,13 @@ export async function runCreate(opts: CreateOptions): Promise<void> {
 
   const client = new JiraClient(profile.config, profile.apiToken);
 
-  const customFields = await withResolvedSprint(client, parsedFields, opts.sprint, {
-    projectKey,
-    board: opts.board,
-    customFieldDefs,
-  });
+  const { customFields, warnings: sprintWarnings } = await withResolvedSprint(
+    client,
+    parsedFields,
+    opts.sprint,
+    { projectKey, board: opts.board, customFieldDefs }
+  );
+  reportWarnings(sprintWarnings);
 
   let assigneeAccountId: string | undefined;
   let assigneeDisplayName: string | undefined;
@@ -103,7 +114,6 @@ export async function runCreate(opts: CreateOptions): Promise<void> {
     versions: normalizeNameList(opts.affectsVersions),
     customFields,
   };
-
 
   if (opts.dryRun) {
     const dryRunAttachments = await prepareAttachments(
@@ -160,18 +170,29 @@ export async function runCreate(opts: CreateOptions): Promise<void> {
     false
   );
   if (applied.attachedNames.length > 0) {
-    await client.editIssue(result.key, { descriptionMarkdown: applied.body, noWiki: opts.noWiki });
-    await embedDescriptionImages(client, result.key, applied.media, applied.layout);
+    await withUploadRollback(
+      client,
+      () => applied.uploads,
+      async () => {
+        await client.editIssue(result.key, { descriptionMarkdown: applied.body, noWiki: opts.noWiki });
+        await embedDescriptionImages(client, result.key, applied.media, applied.layout);
+      }
+    );
   }
 
+  const url = issueUrl(profile.config.baseUrl, result.key);
   if (shouldOutputJson(opts)) {
     printJson({
       ...result,
+      url,
       ...(applied.attachedNames.length > 0 ? { attachments: applied.attachedNames } : {}),
+      ...reuseJson(applied),
     });
     return;
   }
   console.log(`✓ Created ${result.key}`);
+  printReuse(applied);
+  console.log(`  ${url}`);
 }
 
 /**

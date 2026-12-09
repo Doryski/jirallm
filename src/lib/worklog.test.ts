@@ -5,7 +5,18 @@ import {
   validateAll,
   formatStartedForJira,
   formatDurationHuman,
+  parseDate,
 } from './worklog.js';
+
+describe('parseDate', () => {
+  it('parses an ISO 8601 datetime', () => {
+    expect(parseDate('2026-05-23T09:00:00Z', 'started').toISOString()).toBe('2026-05-23T09:00:00.000Z');
+  });
+
+  it('names the field in the error for an invalid value', () => {
+    expect(() => parseDate('nope', '--started')).toThrow('Invalid --started: "nope" (must be ISO 8601)');
+  });
+});
 
 describe('parseDuration', () => {
   it.each([

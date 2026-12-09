@@ -83,10 +83,16 @@ class ExitError extends Error {
 
 let logs: string[];
 let writes: string[];
+const originalStdoutIsTTY = process.stdout.isTTY;
+
+function setStdoutTTY(value: boolean | undefined) {
+  Object.defineProperty(process.stdout, 'isTTY', { value, configurable: true });
+}
 
 beforeEach(() => {
   logs = [];
   writes = [];
+  setStdoutTTY(true);
   vi.spyOn(console, 'log').mockImplementation((...a) => {
     logs.push(a.map(String).join(' '));
   });
@@ -114,6 +120,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  setStdoutTTY(originalStdoutIsTTY);
 });
 
 describe('runDoctor -P org inference', () => {
@@ -206,6 +213,16 @@ describe('runDoctor --json', () => {
     expect(results.map((r: { name: string }) => r.name)).toEqual(
       expect.arrayContaining(['Node.js', 'ffmpeg', 'OS keychain', 'Config'])
     );
+  });
+
+  it('emits JSON without the flag when stdout is not a TTY', async () => {
+    setStdoutTTY(false);
+
+    await runDoctor({ org: 'acme' });
+
+    expect(intro).not.toHaveBeenCalled();
+    expect(outro).not.toHaveBeenCalled();
+    expect(Array.isArray(JSON.parse(writes.join('')))).toBe(true);
   });
 });
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { convertADFToMarkdown } from './adfToMarkdown.js';
+import { markdownToWiki } from './markdownToWiki.js';
 
 function doc(...content: unknown[]): never {
   return { version: 1, type: 'doc', content } as never;
@@ -85,6 +86,56 @@ describe('convertADFToMarkdown malformed nodes', () => {
       })
     );
     expect(out).toBe('- a\n- b');
+  });
+
+  it('indents nested and mixed lists under their parent item', () => {
+    const item = (...content: unknown[]) => ({ type: 'listItem', content });
+    const out = convertADFToMarkdown(
+      doc(
+        {
+          type: 'bulletList',
+          content: [
+            item(
+              paragraph(text('parent')),
+              {
+                type: 'orderedList',
+                content: [
+                  item(paragraph(text('first')), {
+                    type: 'bulletList',
+                    content: [item(paragraph(text('deep')))],
+                  }),
+                ],
+              }
+            ),
+          ],
+        },
+        {
+          type: 'orderedList',
+          content: [item(paragraph(text('one')), { type: 'bulletList', content: [item(paragraph(text('child')))] })],
+        }
+      )
+    );
+    expect(out).toContain('- parent\n  1. first\n     - deep');
+    expect(out).toContain('1. one\n   - child');
+  });
+
+  it('indents only nested lists inside a list item, leaving other blocks unindented', () => {
+    const item = (...content: unknown[]) => ({ type: 'listItem', content });
+    const out = convertADFToMarkdown(
+      doc({
+        type: 'bulletList',
+        content: [
+          item(
+            paragraph(text('intro')),
+            { type: 'codeBlock', attrs: { language: 'ts' }, content: [text('const a = 1;\nconst b = 2;')] },
+            { type: 'bulletList', content: [item(paragraph(text('nested')))] }
+          ),
+        ],
+      })
+    );
+    expect(out).toContain('\n```ts\nconst a = 1;\nconst b = 2;\n```\n');
+    expect(out).toContain('\n  - nested');
+    expect(out.startsWith('- intro')).toBe(true);
   });
 
   it('skips malformed marks on a text node', () => {
@@ -226,5 +277,43 @@ describe('convertADFToMarkdown attachment links', () => {
     expect(convertADFToMarkdown(doc(media({ id: '../../x' })))).toBe(
       '![embedded media](media/x)\n'
     );
+  });
+});
+
+describe('convertADFToMarkdown round-trip through markdownToWiki', () => {
+  const item = (...content: unknown[]) => ({ type: 'listItem', content });
+  const cell = (type: string, value: string) => ({ type, content: [paragraph(text(value))] });
+  const table = {
+    type: 'table',
+    content: [
+      { type: 'tableRow', content: [cell('tableHeader', 'h1'), cell('tableHeader', 'h2')] },
+      { type: 'tableRow', content: [cell('tableCell', 'a'), cell('tableCell', 'b')] },
+    ],
+  };
+  const wikiLines = (adf: never) => markdownToWiki(convertADFToMarkdown(adf)).split('\n');
+
+  it('keeps a table inside a list item as the same wiki table as a top-level one', () => {
+    const topLevel = wikiLines(doc(table)).filter((line) => line.startsWith('|'));
+    const inList = wikiLines(
+      doc({ type: 'bulletList', content: [item(paragraph(text('intro')), table)] })
+    ).filter((line) => line.startsWith('|'));
+    expect(topLevel[0]).toBe('||h1||h2||');
+    expect(inList).toEqual(topLevel);
+  });
+
+  it('turns nested bullets into a second-level wiki bullet', () => {
+    const lines = wikiLines(
+      doc({
+        type: 'bulletList',
+        content: [
+          item(paragraph(text('parent')), {
+            type: 'bulletList',
+            content: [item(paragraph(text('child')))],
+          }),
+        ],
+      })
+    );
+    expect(lines).toContain('* parent');
+    expect(lines).toContain('** child');
   });
 });

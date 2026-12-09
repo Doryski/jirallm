@@ -2,16 +2,19 @@ import { loadProfile } from '../../lib/config.js';
 import { JiraClient } from '../../lib/jiraClient.js';
 import { resolveOrg } from '../resolveOrg.js';
 import { printJson, shouldOutputJson } from '../jsonOutput.js';
+import { slimComponent } from '../../lib/slimMeta.js';
 
 export type ComponentsOptions = {
   org?: string;
   project?: string;
   json?: boolean;
+  pick?: string;
+  raw?: boolean;
 };
 
 export async function runComponents(opts: ComponentsOptions): Promise<void> {
   try {
-    const org = resolveOrg(undefined, opts.org, opts.project ?? '');
+    const org = resolveOrg(undefined, opts.org, opts.project);
     const profile = await loadProfile({ org, project: opts.project });
     const client = new JiraClient(profile.config, profile.apiToken);
 
@@ -19,7 +22,7 @@ export async function runComponents(opts: ComponentsOptions): Promise<void> {
     const components = await client.listComponents(projectKey);
 
     if (shouldOutputJson(opts)) {
-      printJson(components);
+      printJson(opts.raw ? components : components.map(slimComponent), opts);
       return;
     }
 

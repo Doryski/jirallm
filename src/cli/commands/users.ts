@@ -11,6 +11,7 @@ export type UsersOptions = {
   issue?: string;
   limit?: string;
   json?: boolean;
+  pick?: string;
 };
 
 type Scope = { org: string; client: JiraClient; issueKey?: string; projectKey?: string };
@@ -19,12 +20,12 @@ async function resolveScope(opts: UsersOptions): Promise<Scope> {
   const parsed = opts.issue ? parseIssueKey(opts.issue) : undefined;
 
   if (!parsed && !opts.project) {
-    const org = resolveOrg(undefined, opts.org, '');
+    const org = resolveOrg(undefined, opts.org);
     const profile = await loadOrgProfile({ org });
     return { org, client: new JiraClient(profile.config, profile.apiToken) };
   }
 
-  const org = resolveOrg(parsed?.org, opts.org, parsed?.projectKey ?? opts.project ?? '');
+  const org = resolveOrg(parsed?.org, opts.org, parsed?.projectKey ?? opts.project);
   const profile = await loadProfile({ org, project: parsed?.projectKey ?? opts.project });
   return {
     org,
@@ -62,7 +63,7 @@ export async function runUsers(opts: UsersOptions): Promise<void> {
   const users = await findUsers(scope, opts.query, limit);
 
   if (shouldOutputJson(opts)) {
-    printJson(users);
+    printJson(users, opts);
     return;
   }
 

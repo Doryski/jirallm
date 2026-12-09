@@ -91,6 +91,38 @@ describe('markdownToWiki — lists', () => {
   it('converts nested bullets via indent depth', () => {
     expect(markdownToWiki('- top\n  - nested')).toBe('* top\n** nested');
   });
+
+  it('nests 4-space indented bullets one level deeper', () => {
+    expect(markdownToWiki('- top\n    - nested\n- next')).toBe('* top\n** nested\n* next');
+  });
+
+  it('converts three levels and pops back to the matching level', () => {
+    const md = '- a\n  - b\n    - c\n  - d\n- e';
+    expect(markdownToWiki(md)).toBe('* a\n** b\n*** c\n** d\n* e');
+  });
+
+  it('nests an ordered list inside a bullet', () => {
+    expect(markdownToWiki('- a\n  1. one\n  2. two')).toBe('* a\n*# one\n*# two');
+  });
+
+  it('nests a bullet inside an ordered list', () => {
+    expect(markdownToWiki('1. one\n   - sub\n2. two')).toBe('# one\n#* sub\n# two');
+  });
+
+  it('treats a tab as one indent level', () => {
+    expect(markdownToWiki('- a\n\t- b\n\t\t- c')).toBe('* a\n** b\n*** c');
+  });
+
+  it('appends an indented continuation line to its item', () => {
+    expect(markdownToWiki('- first line\n  **still** first\n- second')).toBe(
+      '* first line *still* first\n* second'
+    );
+  });
+
+  it('resets the list after a blank line and a paragraph', () => {
+    const md = '- a\n  - b\n\nParagraph\n\n  - c';
+    expect(markdownToWiki(md)).toBe('* a\n** b\n\nParagraph\n\n* c');
+  });
 });
 
 describe('markdownToWiki — blocks', () => {

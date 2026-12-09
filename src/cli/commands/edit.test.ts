@@ -23,6 +23,8 @@ const getCurrentUserMock = vi.fn();
 const searchAssignableUsersMock = vi.fn();
 const searchUsersMock = vi.fn();
 const uploadAttachmentMock = vi.fn();
+const fetchIssueAttachmentsMock = vi.fn(async () => [] as Array<Record<string, unknown>>);
+const hashAttachmentMock = vi.fn();
 const getIssueDescriptionAdfMock = vi.fn();
 const updateIssueDescriptionAdfMock = vi.fn();
 const detectSprintFieldIdMock = vi.fn();
@@ -30,10 +32,19 @@ const listBoardsMock = vi.fn();
 const listSprintsMock = vi.fn();
 const findBoardByNameMock = vi.fn();
 const getEditFieldsMock = vi.fn();
+const listFieldsMock = vi.fn();
+const fetchAttachmentReferencesMock = vi.fn();
+const fetchIssueCommentsMock = vi.fn();
+const deleteAttachmentMock = vi.fn();
 vi.mock('../../lib/jiraClient.js', () => ({
   JiraClient: class {
+    fetchAttachmentReferences = fetchAttachmentReferencesMock;
+    fetchIssueComments = fetchIssueCommentsMock;
+    deleteAttachment = deleteAttachmentMock;
     getEditFields = getEditFieldsMock;
     uploadAttachment = uploadAttachmentMock;
+    fetchIssueAttachments = fetchIssueAttachmentsMock;
+    hashAttachment = hashAttachmentMock;
     getIssueDescriptionAdf = getIssueDescriptionAdfMock;
     updateIssueDescriptionAdf = updateIssueDescriptionAdfMock;
     editIssue = editIssueMock;
@@ -44,7 +55,13 @@ vi.mock('../../lib/jiraClient.js', () => ({
     listBoards = listBoardsMock;
     listSprints = listSprintsMock;
     findBoardByName = findBoardByNameMock;
+    listFields = listFieldsMock;
   },
+}));
+
+vi.mock('../../lib/adfMedia.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lib/adfMedia.js')>()),
+  isExistingFile: () => true,
 }));
 
 import { loadProfile } from '../../lib/config.js';
@@ -68,6 +85,12 @@ beforeEach(async () => {
   ]);
   getIssueDescriptionAdfMock.mockReset();
   updateIssueDescriptionAdfMock.mockReset();
+  fetchAttachmentReferencesMock.mockReset();
+  fetchAttachmentReferencesMock.mockResolvedValue({ attachments: [], renderedDescription: '' });
+  fetchIssueCommentsMock.mockReset();
+  fetchIssueCommentsMock.mockResolvedValue([]);
+  deleteAttachmentMock.mockReset();
+  deleteAttachmentMock.mockResolvedValue(undefined);
   getCurrentUserMock.mockReset();
   searchAssignableUsersMock.mockReset();
   searchAssignableUsersMock.mockResolvedValue([]);
@@ -75,6 +98,8 @@ beforeEach(async () => {
   searchUsersMock.mockResolvedValue([]);
   detectSprintFieldIdMock.mockReset();
   detectSprintFieldIdMock.mockResolvedValue('customfield_10020');
+  listFieldsMock.mockReset();
+  listFieldsMock.mockResolvedValue([{ id: 'summary', name: 'Summary', custom: false }]);
   listBoardsMock.mockReset();
   listBoardsMock.mockResolvedValue({
     values: [{ id: 1, name: 'Scrum', type: 'scrum' }],
@@ -236,7 +261,17 @@ describe('runEdit', () => {
   it('emits {issueKey, updated:true} when --json after success', async () => {
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     await runEdit({ issueKey: 'PROJ-1', summary: 'x', json: true });
-    expect(JSON.parse(writes.join(''))).toEqual({ issueKey: 'PROJ-1', updated: true });
+    expect(JSON.parse(writes.join(''))).toEqual({
+      issueKey: 'PROJ-1',
+      url: 'https://x/browse/PROJ-1',
+      updated: true,
+    });
+  });
+
+  it('prints the browser URL after a human update', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runEdit({ issueKey: 'PROJ-1', summary: 'x' });
+    expect(logs).toEqual(['✓ Updated PROJ-1', '  https://x/browse/PROJ-1']);
   });
 
   it('passes --parent and --due through to editIssue', async () => {
@@ -304,6 +339,49 @@ describe('runEdit', () => {
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     await runEdit({ issueKey: 'PROJ-1', sprint: 'none' });
     expect(editIssueMock.mock.calls[0][1].customFields).toEqual({ customfield_10020: null });
+  });
+
+  it('skips --sprint none with a warning on a site without a Sprint field', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    detectSprintFieldIdMock.mockResolvedValue(undefined);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await runEdit({ issueKey: 'PROJ-1', sprint: 'none', summary: 'x' });
+    expect(warn).toHaveBeenCalledWith('Warning: --sprint none ignored: this Jira site has no Sprint field');
+    expect(editIssueMock.mock.calls[0][1].customFields).toBeUndefined();
+  });
+
+  it('skips editIssue and reports updated:false when --sprint none leaves nothing to send', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    detectSprintFieldIdMock.mockResolvedValue(undefined);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await runEdit({ issueKey: 'PROJ-1', sprint: 'none', json: true });
+    expect(warn).toHaveBeenCalledWith('Warning: --sprint none ignored: this Jira site has no Sprint field');
+    expect(editIssueMock).not.toHaveBeenCalled();
+    expect(JSON.parse(writes.join(''))).toEqual({
+      issueKey: 'PROJ-1',
+      url: 'https://x/browse/PROJ-1',
+      updated: false,
+    });
+  });
+
+  it('prints "Nothing to update" for a human when --sprint none leaves nothing to send', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    detectSprintFieldIdMock.mockResolvedValue(undefined);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await runEdit({ issueKey: 'PROJ-1', sprint: 'none' });
+    expect(editIssueMock).not.toHaveBeenCalled();
+    expect(logs).toEqual(['Nothing to update on PROJ-1']);
+  });
+
+  it('reports an unreadable field catalog separately from a missing Sprint field', async () => {
+    detectSprintFieldIdMock.mockResolvedValue(undefined);
+    listFieldsMock.mockRejectedValue(
+      Object.assign(new Error('Forbidden'), { isJiraApiError: true, status: 403, statusText: 'Forbidden' })
+    );
+    await expect(runEdit({ issueKey: 'PROJ-1', sprint: '42' })).rejects.toThrow(
+      /Could not read the Jira field catalog \(HTTP 403 Forbidden\)/
+    );
+    expect(editIssueMock).not.toHaveBeenCalled();
   });
 
   it('uses --board to disambiguate --sprint active', async () => {
@@ -383,6 +461,7 @@ describe('runEdit', () => {
     expect(updateIssueDescriptionAdfMock).not.toHaveBeenCalled();
     expect(JSON.parse(writes.join(''))).toEqual({
       issueKey: 'PROJ-1',
+      url: 'https://x/browse/PROJ-1',
       updated: false,
       attachments: ['report.txt'],
     });
@@ -395,6 +474,7 @@ describe('runEdit', () => {
     await runEdit({ issueKey: 'PROJ-1', attach: ['/tmp/a.txt', '/tmp/b.txt'] });
     expect(editIssueMock).not.toHaveBeenCalled();
     expect(logs).toContain('✓ Attached 2 file(s) to PROJ-1');
+    expect(logs).toContain('  https://x/browse/PROJ-1');
     warn.mockRestore();
   });
 
@@ -444,6 +524,82 @@ describe('runEdit', () => {
     await runEdit({ issueKey: 'PROJ-1', description: 'plain' });
     expect(uploadAttachmentMock).not.toHaveBeenCalled();
     expect(updateIssueDescriptionAdfMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('runEdit — orphaned attachment cleanup', () => {
+  const OLD = { id: '100', filename: 'old.png' };
+  const SHARED = { id: '101', filename: 'shared.png' };
+  const PLAIN = { id: '102', filename: 'plain.txt' };
+  const img = (id: string) => `<img src="/rest/api/3/attachment/content/${id}" />`;
+
+  function comment(id: string, renderedBody: string) {
+    return { id, author: { displayName: 'A' }, created: '2026-01-01', body: '', renderedBody };
+  }
+
+  beforeEach(() => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    fetchAttachmentReferencesMock
+      .mockResolvedValueOnce({ attachments: [OLD, SHARED, PLAIN], renderedDescription: `${img(OLD.id)}${img(SHARED.id)}` })
+      .mockResolvedValue({ attachments: [OLD, SHARED, PLAIN], renderedDescription: '<p>new</p>' });
+    fetchIssueCommentsMock.mockResolvedValue([comment('7', img(SHARED.id))]);
+  });
+
+  it('deletes media of the replaced description that nothing references any more', async () => {
+    await runEdit({ issueKey: 'PROJ-1', description: 'new', json: true });
+
+    expect(deleteAttachmentMock).toHaveBeenCalledTimes(1);
+    expect(deleteAttachmentMock).toHaveBeenCalledWith(OLD.id);
+    const parsed = JSON.parse(writes.join(''));
+    expect(parsed.deletedAttachments).toEqual([OLD]);
+    expect(parsed.keptAttachments).toEqual([{ ...SHARED, reason: 'still referenced on the issue' }]);
+  });
+
+  it('prints one line per deleted attachment', async () => {
+    await runEdit({ issueKey: 'PROJ-1', description: 'new' });
+
+    expect(logs).toEqual([
+      '✓ Updated PROJ-1',
+      '  deleted attachment old.png (100) (no longer referenced)',
+      '  https://x/browse/PROJ-1',
+    ]);
+  });
+
+  it('leaves attachments alone when the description is not replaced', async () => {
+    await runEdit({ issueKey: 'PROJ-1', summary: 'x' });
+
+    expect(fetchAttachmentReferencesMock).not.toHaveBeenCalled();
+    expect(deleteAttachmentMock).not.toHaveBeenCalled();
+  });
+
+  it('--keep-attachments skips the cleanup', async () => {
+    await runEdit({ issueKey: 'PROJ-1', description: 'new', keepAttachments: true, json: true });
+
+    expect(fetchAttachmentReferencesMock).not.toHaveBeenCalled();
+    expect(deleteAttachmentMock).not.toHaveBeenCalled();
+    expect(JSON.parse(writes.join(''))).not.toHaveProperty('deletedAttachments');
+  });
+
+  it('dry run lists candidates to check and those a comment keeps', async () => {
+    await runEdit({ issueKey: 'PROJ-1', description: 'new', dryRun: true, json: true });
+
+    expect(editIssueMock).not.toHaveBeenCalled();
+    expect(deleteAttachmentMock).not.toHaveBeenCalled();
+    const parsed = JSON.parse(writes.join(''));
+    expect(parsed.attachmentsToCheck).toEqual([OLD]);
+    expect(parsed.keptAttachments).toEqual([{ ...SHARED, reason: 'referenced elsewhere' }]);
+  });
+
+  it('rolls back uploads when editIssue fails and does not clean up', async () => {
+    editIssueMock.mockRejectedValue(new Error('edit boom'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(
+      runEdit({ issueKey: 'PROJ-1', description: 'new', attach: ['/tmp/new.png'] })
+    ).rejects.toThrow('edit boom');
+
+    expect(deleteAttachmentMock).toHaveBeenCalledTimes(1);
+    expect(deleteAttachmentMock).toHaveBeenCalledWith('id-/tmp/new.png');
   });
 });
 

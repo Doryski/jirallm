@@ -103,6 +103,7 @@ describe('runAssign', () => {
     ]);
     await runAssign({ issueKey: 'PROJ-1', assignee: 'Nadia Khan' });
     expect(logs.join('\n')).toContain('Nadia Khan');
+    expect(logs).toContain('  https://x/browse/PROJ-1');
   });
 
   it('shows the resolved displayName in dry-run output', async () => {
@@ -120,14 +121,14 @@ describe('runAssign', () => {
     const parsed = JSON.parse(writes.join(''));
     expect(parsed).toEqual({
       dryRun: true,
-      results: [{ issueKey: 'PROJ-1', accountId: '5ac1234567890abcdefghijk' }],
+      results: [{ issueKey: 'PROJ-1', accountId: '5ac1234567890abcdefghijk', url: 'https://x/browse/PROJ-1' }],
     });
   });
 
   it('emits per-key results JSON on success', async () => {
     await runAssign({ issueKey: 'PROJ-1', assignee: '5ac1234567890abcdefghijk', json: true });
     expect(JSON.parse(writes.join(''))).toEqual({
-      results: [{ issueKey: 'PROJ-1', accountId: '5ac1234567890abcdefghijk' }],
+      results: [{ issueKey: 'PROJ-1', accountId: '5ac1234567890abcdefghijk', url: 'https://x/browse/PROJ-1' }],
     });
   });
 
@@ -146,8 +147,8 @@ describe('runAssign', () => {
     await runAssign({ issueKey: 'PROJ-1,PROJ-2', assignee: '5ac1234567890abcdefghijk', json: true });
     expect(JSON.parse(writes.join(''))).toEqual({
       results: [
-        { issueKey: 'PROJ-1', accountId: '5ac1234567890abcdefghijk' },
-        { issueKey: 'PROJ-2', accountId: '5ac1234567890abcdefghijk' },
+        { issueKey: 'PROJ-1', accountId: '5ac1234567890abcdefghijk', url: 'https://x/browse/PROJ-1' },
+        { issueKey: 'PROJ-2', accountId: '5ac1234567890abcdefghijk', url: 'https://x/browse/PROJ-2' },
       ],
     });
   });

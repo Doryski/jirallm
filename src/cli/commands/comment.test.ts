@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../lib/config.js', () => ({
@@ -14,9 +18,15 @@ const deleteCommentMock = vi.fn();
 const getCommentMock = vi.fn();
 const fetchIssueCommentsMock = vi.fn();
 const uploadAttachmentMock = vi.fn();
+const fetchIssueAttachmentsMock = vi.fn(async () => [] as Array<Record<string, unknown>>);
+const hashAttachmentMock = vi.fn();
 const updateCommentAdfMock = vi.fn();
+const fetchAttachmentReferencesMock = vi.fn();
+const deleteAttachmentMock = vi.fn();
 vi.mock('../../lib/jiraClient.js', () => ({
   JiraClient: class {
+    fetchAttachmentReferences = fetchAttachmentReferencesMock;
+    deleteAttachment = deleteAttachmentMock;
     updateCommentAdf = updateCommentAdfMock;
     addComment = addCommentMock;
     updateComment = updateCommentMock;
@@ -24,6 +34,8 @@ vi.mock('../../lib/jiraClient.js', () => ({
     getComment = getCommentMock;
     fetchIssueComments = fetchIssueCommentsMock;
     uploadAttachment = uploadAttachmentMock;
+    fetchIssueAttachments = fetchIssueAttachmentsMock;
+    hashAttachment = hashAttachmentMock;
     convertADFToMarkdown = (body: unknown) => (typeof body === 'string' ? body : '');
   },
 }));
@@ -31,6 +43,11 @@ vi.mock('../../lib/jiraClient.js', () => ({
 const confirmOrAbortMock = vi.fn();
 vi.mock('../confirm.js', () => ({
   confirmOrAbort: (...args: unknown[]) => confirmOrAbortMock(...args),
+}));
+
+vi.mock('../../lib/adfMedia.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lib/adfMedia.js')>()),
+  isExistingFile: () => true,
 }));
 
 import { runComment, runCommentList, runDeleteComment, runEditComment } from './comment.js';
@@ -55,8 +72,15 @@ beforeEach(() => {
   getCommentMock.mockReset();
   fetchIssueCommentsMock.mockReset();
   uploadAttachmentMock.mockReset();
+  fetchIssueAttachmentsMock.mockReset();
+  fetchIssueAttachmentsMock.mockResolvedValue([]);
+  hashAttachmentMock.mockReset();
   updateCommentAdfMock.mockReset();
   confirmOrAbortMock.mockReset();
+  fetchAttachmentReferencesMock.mockReset();
+  deleteAttachmentMock.mockReset();
+  fetchAttachmentReferencesMock.mockResolvedValue({ attachments: [], renderedDescription: '' });
+  deleteAttachmentMock.mockResolvedValue(undefined);
   addCommentMock.mockResolvedValue({ id: 'new-1' });
   confirmOrAbortMock.mockResolvedValue(true);
   Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
@@ -76,7 +100,7 @@ describe('runDeleteComment', () => {
       body: 'the comment text',
     });
     await runDeleteComment('PROJ-1', '55', { dryRun: true });
-    expect(getCommentMock).toHaveBeenCalledWith('PROJ-1', '55');
+    expect(getCommentMock).toHaveBeenCalledWith('PROJ-1', '55', { rendered: true });
     expect(deleteCommentMock).not.toHaveBeenCalled();
     expect(confirmOrAbortMock).not.toHaveBeenCalled();
     expect(logs.join('\n')).toContain('the comment text');
@@ -92,7 +116,7 @@ describe('runDeleteComment', () => {
     });
     confirmOrAbortMock.mockResolvedValue(true);
     await runDeleteComment('PROJ-1', '55', {});
-    expect(getCommentMock).toHaveBeenCalledWith('PROJ-1', '55');
+    expect(getCommentMock).toHaveBeenCalledWith('PROJ-1', '55', { rendered: true });
     expect(confirmOrAbortMock).toHaveBeenCalledTimes(1);
     expect(deleteCommentMock).toHaveBeenCalledWith('PROJ-1', '55');
   });
@@ -134,6 +158,19 @@ describe('runDeleteComment', () => {
     expect(parsed).toMatchObject({ dryRun: true, issueKey: 'PROJ-1', id: '55', body: 'json body' });
     expect(deleteCommentMock).not.toHaveBeenCalled();
   });
+
+  it('--json --yes prints only a JSON result after deleting', async () => {
+    getCommentMock.mockResolvedValue({
+      id: '55',
+      author: { displayName: 'Alice' },
+      created: '2026-01-01',
+      body: 'json body',
+    });
+    await runDeleteComment('PROJ-1', '55', { yes: true, json: true });
+    expect(deleteCommentMock).toHaveBeenCalledWith('PROJ-1', '55');
+    expect(JSON.parse(writes.join(''))).toEqual({ issueKey: 'PROJ-1', id: '55', deleted: true, deletedAttachments: [], keptAttachments: [] });
+    expect(logs).toEqual([]);
+  });
 });
 
 describe('runComment', () => {
@@ -154,7 +191,14 @@ describe('runComment', () => {
     const parsed = JSON.parse(writes.join(''));
     expect(parsed.issueKey).toBe('PROJ-1');
     expect(parsed.posted[0].id).toBe('c-1');
+    expect(parsed.posted[0].url).toBe('https://x/browse/PROJ-1?focusedCommentId=c-1');
     expect(logs.join('\n')).not.toContain('Posting');
+  });
+
+  it('prints a comment URL under each posted chunk', async () => {
+    addCommentMock.mockResolvedValueOnce({ id: '101' });
+    await runComment('PROJ-1', { text: 'hello', noWiki: true });
+    expect(logs).toContain('    https://x/browse/PROJ-1?focusedCommentId=101');
   });
 
   it('dry-run does not post', async () => {
@@ -235,7 +279,9 @@ describe('runComment', () => {
     expect(adf.content[1]).toEqual({
       type: 'mediaSingle',
       attrs: { layout: 'align-start', width: 50 },
-      content: [{ type: 'media', attrs: { type: 'file', id: 'uuid-1', collection: '' } }],
+      content: [
+        { type: 'media', attrs: { type: 'file', id: 'uuid-1', collection: '', alt: 'shot.png' } },
+      ],
     });
     expect(adf.content[2]).toEqual({
       type: 'paragraph',
@@ -306,7 +352,9 @@ describe('runComment', () => {
     const [, , adf] = updateCommentAdfMock.mock.calls[0];
     expect(adf.content[1]).toEqual({
       type: 'mediaGroup',
-      content: [{ type: 'media', attrs: { type: 'file', id: 'uuid-f', collection: '' } }],
+      content: [
+        { type: 'media', attrs: { type: 'file', id: 'uuid-f', collection: '', alt: 'report.txt' } },
+      ],
     });
   });
 
@@ -343,7 +391,7 @@ describe('runEditComment', () => {
 
   it('updates the comment with wiki-converted body from --text', async () => {
     await runEditComment('PROJ-1', '55', { text: '# Title' });
-    expect(getCommentMock).toHaveBeenCalledWith('PROJ-1', '55');
+    expect(getCommentMock).toHaveBeenCalledWith('PROJ-1', '55', { rendered: true });
     expect(updateCommentMock).toHaveBeenCalledWith('PROJ-1', '55', 'h1. Title');
     expect(logs.join('\n')).toContain('Updated comment 55');
   });
@@ -362,7 +410,17 @@ describe('runEditComment', () => {
   it('--json outputs structured result', async () => {
     await runEditComment('PROJ-1', '55', { text: 'new', noWiki: true, json: true });
     const parsed = JSON.parse(writes.join(''));
-    expect(parsed).toMatchObject({ issueKey: 'PROJ-1', id: '55', updated: true });
+    expect(parsed).toMatchObject({
+      issueKey: 'PROJ-1',
+      id: '55',
+      url: 'https://x/browse/PROJ-1?focusedCommentId=55',
+      updated: true,
+    });
+  });
+
+  it('prints the comment URL after a human update', async () => {
+    await runEditComment('PROJ-1', '55', { text: 'new', noWiki: true });
+    expect(logs).toContain('  https://x/browse/PROJ-1?focusedCommentId=55');
   });
 
   it('throws on empty body', async () => {
@@ -435,6 +493,137 @@ describe('runEditComment', () => {
       type: 'text',
       text: 'Po poprawce',
       marks: [{ type: 'em' }],
+    });
+  });
+
+  describe('existing embedded media', () => {
+    const before = {
+      type: 'mediaSingle',
+      attrs: { layout: 'center', width: 80 },
+      content: [{ type: 'media', attrs: { type: 'file', id: 'uuid-a', collection: '', alt: 'before.png' } }],
+    };
+    const beforeCaption = {
+      type: 'paragraph',
+      content: [{ type: 'text', text: 'Before', marks: [{ type: 'em' }] }],
+    };
+    const log = {
+      type: 'mediaGroup',
+      content: [{ type: 'media', attrs: { type: 'file', id: 'uuid-b', collection: '' } }],
+    };
+    const logCaption = {
+      type: 'paragraph',
+      content: [{ type: 'text', text: 'Server log', marks: [{ type: 'em' }] }],
+    };
+    const newText = { type: 'paragraph', content: [{ type: 'text', text: 'updated body' }] };
+
+    function adf(...content: unknown[]) {
+      return { version: 1, type: 'doc', content };
+    }
+
+    function comment(body: unknown) {
+      return { id: '55', author: { displayName: 'Alice' }, created: '2026-01-01', body };
+    }
+
+    beforeEach(() => {
+      getCommentMock.mockReset();
+      getCommentMock
+        .mockResolvedValueOnce(comment(adf({ type: 'paragraph' }, before, beforeCaption, log, logCaption)))
+        .mockResolvedValue(comment(adf(newText)));
+      uploadAttachmentMock.mockImplementation(async (_key: string, file: string) => [
+        { id: `id-${file}`, filename: file.split('/').pop(), size: 1 },
+      ]);
+    });
+
+    it('keeps existing media after a text-only edit, verbatim and in order, in one PUT', async () => {
+      await runEditComment('PROJ-1', '55', { text: 'updated body', noWiki: true });
+
+      expect(updateCommentMock).toHaveBeenCalledWith('PROJ-1', '55', 'updated body');
+      expect(updateCommentAdfMock).toHaveBeenCalledTimes(1);
+      const [, , doc] = updateCommentAdfMock.mock.calls[0];
+      expect(doc.content).toEqual([newText, before, beforeCaption, log, logCaption]);
+    });
+
+    it('does not duplicate a re-specified file matched by alt', async () => {
+      getCommentMock.mockReset();
+      getCommentMock
+        .mockResolvedValueOnce(comment(adf(before, beforeCaption, log, logCaption)))
+        .mockResolvedValue(
+          comment(
+            adf(
+              newText,
+              { type: 'paragraph', content: [{ type: 'text', text: '⟦jirallm-media-0⟧' }] },
+              {
+                type: 'mediaGroup',
+                content: [{ type: 'media', attrs: { type: 'file', id: 'uuid-new', collection: '' } }],
+              }
+            )
+          )
+        );
+
+      await runEditComment('PROJ-1', '55', {
+        text: 'updated body',
+        noWiki: true,
+        attachImages: ['/tmp/before.png'],
+      });
+
+      const [, , doc] = updateCommentAdfMock.mock.calls[0];
+      const ids = doc.content.map((n: { content?: Array<{ attrs?: { id?: string } }> }) => n.content?.[0]?.attrs?.id);
+      expect(ids.filter(Boolean)).toEqual(['uuid-new', 'uuid-b']);
+    });
+
+    it('drops a re-specified block matched by caption', async () => {
+      await runEditComment('PROJ-1', '55', {
+        text: 'updated body',
+        noWiki: true,
+        dryRun: true,
+        json: true,
+        attachMedia: ['/tmp/server.log:"Server log"'],
+      });
+
+      const parsed = JSON.parse(writes.join(''));
+      expect(parsed.preservedMedia).toEqual({
+        count: 1,
+        blocks: [{ filenames: ['before.png'], caption: 'Before' }],
+      });
+    });
+
+    it('--drop-media removes existing media and skips the ADF pass', async () => {
+      await runEditComment('PROJ-1', '55', { text: 'updated body', noWiki: true, dropMedia: true });
+
+      expect(updateCommentMock).toHaveBeenCalled();
+      expect(updateCommentAdfMock).not.toHaveBeenCalled();
+      expect(getCommentMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('dry run reports preservedMedia without writing', async () => {
+      await runEditComment('PROJ-1', '55', { text: 'updated body', noWiki: true, dryRun: true, json: true });
+
+      expect(updateCommentMock).not.toHaveBeenCalled();
+      expect(updateCommentAdfMock).not.toHaveBeenCalled();
+      const parsed = JSON.parse(writes.join(''));
+      expect(parsed.preservedMedia).toEqual({
+        count: 2,
+        blocks: [
+          { filenames: ['before.png'], caption: 'Before' },
+          { filenames: [], caption: 'Server log' },
+        ],
+      });
+    });
+
+    it('human dry run lists the kept media', async () => {
+      await runEditComment('PROJ-1', '55', { text: 'updated body', noWiki: true, dryRun: true });
+
+      const out = logs.join('\n');
+      expect(out).toContain('keeping 2 embedded media block(s)');
+      expect(out).toContain('before.png — "Before"');
+      expect(out).toContain('unnamed media — "Server log"');
+    });
+
+    it('JSON real run reports the preserved count', async () => {
+      await runEditComment('PROJ-1', '55', { text: 'updated body', noWiki: true, json: true });
+
+      const parsed = JSON.parse(writes.join(''));
+      expect(parsed.preservedMedia.count).toBe(2);
     });
   });
 });
@@ -559,5 +748,360 @@ describe('runCommentList', () => {
     expect(fetchIssueCommentsMock).toHaveBeenCalledWith('PROJ-1', { rendered: undefined });
     const parsed = JSON.parse(writes.join(''));
     expect(parsed.comments[0]).not.toHaveProperty('renderedBody');
+  });
+
+  it('--pick comments[].id prints only the ids and implies JSON', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    fetchIssueCommentsMock.mockResolvedValue(sample);
+    await runCommentList('PROJ-1', { pick: 'comments[].id' });
+    expect(JSON.parse(writes.join(''))).toEqual(['1', '2']);
+    expect(logs).toEqual([]);
+  });
+
+  it('--pick applies to the --rendered output', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    fetchIssueCommentsMock.mockResolvedValue([
+      { id: '1', author: { displayName: 'Alice' }, created: '2026-01-01', body: 'hi', renderedBody: '<p>hi</p>' },
+    ]);
+    await runCommentList('PROJ-1', { rendered: true, pick: 'issueKey,comments[].renderedBody' });
+    expect(JSON.parse(writes.join(''))).toEqual({
+      issueKey: 'PROJ-1',
+      'comments[].renderedBody': ['<p>hi</p>'],
+    });
+  });
+});
+
+describe('orphaned attachment cleanup', () => {
+  const OLD_RED = { id: '100', filename: 'red.png' };
+  const NEW_RED = { id: '200', filename: 'red.png' };
+  const NOTES = { id: '300', filename: 'notes.txt' };
+
+  const img = (id: string) => `<img src="https://x/rest/api/3/attachment/content/${id}" />`;
+
+  function rendered(id: string, renderedBody: string) {
+    return { id, author: { displayName: 'Alice' }, created: '2026-01-01', body: 'text', renderedBody };
+  }
+
+  function issueState(input: { description?: string; comments: Array<{ id: string; renderedBody: string }> }) {
+    fetchAttachmentReferencesMock.mockResolvedValue({
+      attachments: [OLD_RED, NEW_RED, NOTES],
+      renderedDescription: input.description ?? '',
+    });
+    fetchIssueCommentsMock.mockResolvedValue(input.comments.map((c) => rendered(c.id, c.renderedBody)));
+  }
+
+  let warnings: string[];
+  let errors: string[];
+
+  beforeEach(() => {
+    warnings = [];
+    errors = [];
+    vi.spyOn(console, 'warn').mockImplementation((...a) => {
+      warnings.push(a.map(String).join(' '));
+    });
+    vi.spyOn(console, 'error').mockImplementation((...a) => {
+      errors.push(a.map(String).join(' '));
+    });
+    getCommentMock.mockResolvedValue(rendered('55', `<p>shot</p>${img(OLD_RED.id)}`));
+    uploadAttachmentMock.mockResolvedValue([{ ...NEW_RED, size: 1 }]);
+  });
+
+  describe('comment:edit', () => {
+    it('deletes the replaced attachment once nothing references it', async () => {
+      issueState({ comments: [{ id: '55', renderedBody: img(NEW_RED.id) }] });
+
+      await runEditComment('PROJ-1', '55', {
+        text: 'new shot',
+        noWiki: true,
+        attachMedia: ['/tmp/red.png'],
+        json: true,
+      });
+
+      expect(fetchIssueCommentsMock).toHaveBeenCalledWith('PROJ-1', { rendered: true });
+      expect(deleteAttachmentMock).toHaveBeenCalledTimes(1);
+      expect(deleteAttachmentMock).toHaveBeenCalledWith(OLD_RED.id);
+      const parsed = JSON.parse(writes.join(''));
+      expect(parsed.deletedAttachments).toEqual([OLD_RED]);
+      expect(parsed.keptAttachments).toEqual([]);
+      expect(parsed).not.toHaveProperty('cleanupErrors');
+    });
+
+    it('keeps the old attachment when the description still embeds it', async () => {
+      issueState({ description: img(OLD_RED.id), comments: [{ id: '55', renderedBody: img(NEW_RED.id) }] });
+
+      await runEditComment('PROJ-1', '55', { text: 'new', noWiki: true, attachMedia: ['/tmp/red.png'], json: true });
+
+      expect(deleteAttachmentMock).not.toHaveBeenCalled();
+      const parsed = JSON.parse(writes.join(''));
+      expect(parsed.deletedAttachments).toEqual([]);
+      expect(parsed.keptAttachments).toEqual([{ ...OLD_RED, reason: 'still referenced on the issue' }]);
+    });
+
+    it('keeps the old attachment when another comment embeds it', async () => {
+      issueState({
+        comments: [
+          { id: '55', renderedBody: img(NEW_RED.id) },
+          { id: '56', renderedBody: `<a href="/secure/attachment/${OLD_RED.id}/red.png">red</a>` },
+        ],
+      });
+
+      await runEditComment('PROJ-1', '55', { text: 'new', noWiki: true, attachMedia: ['/tmp/red.png'] });
+
+      expect(deleteAttachmentMock).not.toHaveBeenCalled();
+    });
+
+    it('--drop-media deletes the dropped media and prints one line per deletion', async () => {
+      issueState({ comments: [{ id: '55', renderedBody: '<p>text only</p>' }] });
+
+      await runEditComment('PROJ-1', '55', { text: 'text only', noWiki: true, dropMedia: true });
+
+      expect(deleteAttachmentMock).toHaveBeenCalledWith(OLD_RED.id);
+      expect(logs).toContain('  deleted attachment red.png (100) (no longer referenced)');
+    });
+
+    it('never touches attachments that were not embedded in the old body', async () => {
+      getCommentMock.mockResolvedValue(rendered('55', '<p>no media</p>'));
+
+      await runEditComment('PROJ-1', '55', { text: 'new', noWiki: true });
+
+      expect(fetchAttachmentReferencesMock).not.toHaveBeenCalled();
+      expect(deleteAttachmentMock).not.toHaveBeenCalled();
+    });
+
+    it('--keep-attachments skips the cleanup and its reads', async () => {
+      issueState({ comments: [{ id: '55', renderedBody: '' }] });
+
+      await runEditComment('PROJ-1', '55', { text: 'new', noWiki: true, dropMedia: true, keepAttachments: true, json: true });
+
+      expect(fetchAttachmentReferencesMock).not.toHaveBeenCalled();
+      expect(deleteAttachmentMock).not.toHaveBeenCalled();
+      expect(JSON.parse(writes.join(''))).not.toHaveProperty('deletedAttachments');
+    });
+
+    it('reports a failed deletion in cleanupErrors and still succeeds', async () => {
+      issueState({ comments: [{ id: '55', renderedBody: '' }] });
+      deleteAttachmentMock.mockRejectedValue(new Error('403 forbidden'));
+
+      await runEditComment('PROJ-1', '55', { text: 'new', noWiki: true, dropMedia: true, json: true });
+
+      const parsed = JSON.parse(writes.join(''));
+      expect(parsed.updated).toBe(true);
+      expect(parsed.deletedAttachments).toEqual([]);
+      expect(parsed.cleanupErrors).toEqual([{ ...OLD_RED, error: '403 forbidden' }]);
+      expect(warnings.join('\n')).toContain('could not delete orphaned attachment red.png (100): 403 forbidden');
+    });
+
+    it('deletes nothing when the after-read fails, and reports why', async () => {
+      fetchAttachmentReferencesMock.mockRejectedValue(new Error('timeout'));
+      fetchIssueCommentsMock.mockResolvedValue([]);
+
+      await runEditComment('PROJ-1', '55', { text: 'new', noWiki: true, dropMedia: true, json: true });
+
+      expect(deleteAttachmentMock).not.toHaveBeenCalled();
+      const parsed = JSON.parse(writes.join(''));
+      expect(parsed.cleanupErrors[0]).toMatchObject({ id: '100' });
+      expect(parsed.cleanupErrors[0].error).toContain('timeout');
+    });
+
+    it('rolls back the new upload when the update fails and rethrows the original error', async () => {
+      updateCommentMock.mockRejectedValue(new Error('update boom'));
+
+      await expect(
+        runEditComment('PROJ-1', '55', { text: 'new', noWiki: true, attachMedia: ['/tmp/red.png'] })
+      ).rejects.toThrow('update boom');
+
+      expect(deleteAttachmentMock).toHaveBeenCalledTimes(1);
+      expect(deleteAttachmentMock).toHaveBeenCalledWith(NEW_RED.id);
+      expect(errors.join('\n')).toContain('Rolled back 1 uploaded attachment(s)');
+    });
+
+    it('keeps the original error when the rollback itself fails', async () => {
+      updateCommentMock.mockRejectedValue(new Error('update boom'));
+      deleteAttachmentMock.mockRejectedValue(new Error('delete boom'));
+
+      await expect(
+        runEditComment('PROJ-1', '55', { text: 'new', noWiki: true, attachMedia: ['/tmp/red.png'] })
+      ).rejects.toThrow('update boom');
+
+      expect(errors.join('\n')).toContain('could not roll back uploaded attachment red.png (200): delete boom');
+    });
+
+    it('dry run lists the candidates to check and those kept elsewhere', async () => {
+      getCommentMock.mockResolvedValue(rendered('55', `${img(OLD_RED.id)}${img(NOTES.id)}`));
+      issueState({
+        comments: [
+          { id: '55', renderedBody: `${img(OLD_RED.id)}${img(NOTES.id)}` },
+          { id: '56', renderedBody: img(NOTES.id) },
+        ],
+      });
+
+      await runEditComment('PROJ-1', '55', { text: 'new', noWiki: true, dryRun: true, json: true });
+
+      expect(deleteAttachmentMock).not.toHaveBeenCalled();
+      const parsed = JSON.parse(writes.join(''));
+      expect(parsed.attachmentsToCheck).toEqual([OLD_RED]);
+      expect(parsed.keptAttachments).toEqual([{ ...NOTES, reason: 'referenced elsewhere' }]);
+    });
+  });
+
+  describe('comment:rm', () => {
+    it('deletes media embedded only in the deleted comment', async () => {
+      getCommentMock.mockResolvedValue(rendered('55', `${img(OLD_RED.id)}${img(NOTES.id)}`));
+      issueState({ comments: [{ id: '56', renderedBody: img(NOTES.id) }] });
+
+      await runDeleteComment('PROJ-1', '55', { yes: true, json: true });
+
+      expect(deleteCommentMock).toHaveBeenCalledWith('PROJ-1', '55');
+      expect(deleteAttachmentMock).toHaveBeenCalledTimes(1);
+      expect(deleteAttachmentMock).toHaveBeenCalledWith(OLD_RED.id);
+      expect(JSON.parse(writes.join(''))).toMatchObject({
+        deleted: true,
+        deletedAttachments: [OLD_RED],
+        keptAttachments: [{ ...NOTES, reason: 'still referenced on the issue' }],
+      });
+    });
+
+    it('does not clean up when the deletion is declined', async () => {
+      confirmOrAbortMock.mockResolvedValue(false);
+
+      await runDeleteComment('PROJ-1', '55', {});
+
+      expect(fetchAttachmentReferencesMock).not.toHaveBeenCalled();
+      expect(deleteAttachmentMock).not.toHaveBeenCalled();
+    });
+
+    it('--keep-attachments deletes only the comment', async () => {
+      await runDeleteComment('PROJ-1', '55', { yes: true, keepAttachments: true });
+
+      expect(deleteCommentMock).toHaveBeenCalled();
+      expect(deleteAttachmentMock).not.toHaveBeenCalled();
+    });
+
+    it('dry run predicts exactly, excluding the comment itself', async () => {
+      getCommentMock.mockResolvedValue(rendered('55', `${img(OLD_RED.id)}${img(NOTES.id)}`));
+      issueState({
+        description: img(NOTES.id),
+        comments: [{ id: '55', renderedBody: `${img(OLD_RED.id)}${img(NOTES.id)}` }],
+      });
+
+      await runDeleteComment('PROJ-1', '55', { dryRun: true, json: true });
+
+      expect(deleteCommentMock).not.toHaveBeenCalled();
+      expect(deleteAttachmentMock).not.toHaveBeenCalled();
+      const parsed = JSON.parse(writes.join(''));
+      expect(parsed.attachmentsToDelete).toEqual([OLD_RED]);
+      expect(parsed.keptAttachments).toEqual([{ ...NOTES, reason: 'referenced elsewhere' }]);
+    });
+
+    it('human dry run prints the attachments it would delete', async () => {
+      issueState({ comments: [] });
+
+      await runDeleteComment('PROJ-1', '55', { dryRun: true });
+
+      expect(logs).toContain('  would delete attachment red.png (100) (embedded only here)');
+    });
+  });
+
+  describe('comment (add)', () => {
+    it('rolls back uploads when addComment fails and rethrows', async () => {
+      addCommentMock.mockRejectedValue(new Error('add boom'));
+
+      await expect(
+        runComment('PROJ-1', { text: 'note', noWiki: true, attach: ['/tmp/red.png'] })
+      ).rejects.toThrow('add boom');
+
+      expect(deleteAttachmentMock).toHaveBeenCalledWith(NEW_RED.id);
+    });
+
+    it('keeps uploads already saved in a posted chunk when a later chunk fails', async () => {
+      uploadAttachmentMock.mockImplementation(async (_key: string, file: string) => [
+        file.endsWith('a.png') ? { ...OLD_RED, filename: 'a.png', size: 1 } : { ...NEW_RED, filename: 'b.png', size: 1 },
+      ]);
+      addCommentMock.mockResolvedValueOnce({ id: 'c1' }).mockRejectedValueOnce(new Error('chunk 2 boom'));
+      const body = `${'x'.repeat(50)}\n\n@@media:a.png@@\n\n${'y'.repeat(50)}\n\n@@media:b.png@@`;
+
+      await expect(
+        runComment('PROJ-1', {
+          text: body,
+          noWiki: true,
+          maxChars: '80',
+          attachMedia: ['/tmp/a.png', '/tmp/b.png'],
+        })
+      ).rejects.toThrow('chunk 2 boom');
+
+      expect(addCommentMock).toHaveBeenCalledTimes(2);
+      expect(deleteAttachmentMock).toHaveBeenCalledTimes(1);
+      expect(deleteAttachmentMock).toHaveBeenCalledWith(NEW_RED.id);
+    });
+  });
+
+  describe('re-uploading a name that already exists on the issue', () => {
+    const PIXELS = 'red pixels';
+    const content = (id: string) => `https://x/rest/api/3/attachment/content/${id}`;
+    let dir: string;
+    let file: string;
+
+    beforeEach(async () => {
+      dir = await mkdtemp(join(tmpdir(), 'jirallm-reuse-'));
+      file = join(dir, 'red.png');
+      await writeFile(file, PIXELS);
+    });
+
+    afterEach(async () => {
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    it('comment:edit uploads changed content under a unique name and deletes the replaced original', async () => {
+      const RENAMED = { id: '200', filename: 'red-2.png' };
+      fetchIssueAttachmentsMock.mockResolvedValue([{ ...OLD_RED, size: 999, content: content(OLD_RED.id) }]);
+      uploadAttachmentMock.mockResolvedValue([{ ...RENAMED, size: PIXELS.length }]);
+      fetchAttachmentReferencesMock.mockResolvedValue({ attachments: [OLD_RED, RENAMED], renderedDescription: '' });
+      fetchIssueCommentsMock.mockResolvedValue([rendered('55', img(RENAMED.id))]);
+
+      await runEditComment('PROJ-1', '55', { text: 'new shot', noWiki: true, attachMedia: [file], json: true });
+
+      expect(hashAttachmentMock).not.toHaveBeenCalled();
+      expect(uploadAttachmentMock).toHaveBeenCalledWith('PROJ-1', file, 'red-2.png');
+      expect(updateCommentMock.mock.calls[0][2]).toContain('[^red-2.png]');
+      expect(deleteAttachmentMock).toHaveBeenCalledTimes(1);
+      expect(deleteAttachmentMock).toHaveBeenCalledWith(OLD_RED.id);
+      const parsed = JSON.parse(writes.join(''));
+      expect(parsed.renamedUploads).toEqual([{ from: 'red.png', to: 'red-2.png', id: '200' }]);
+      expect(parsed.deletedAttachments).toEqual([OLD_RED]);
+      expect(parsed).not.toHaveProperty('reusedAttachments');
+    });
+
+    it('a new comment reuses an identical same-named attachment instead of uploading', async () => {
+      fetchIssueAttachmentsMock.mockResolvedValue([{ ...OLD_RED, size: PIXELS.length, content: content(OLD_RED.id) }]);
+      hashAttachmentMock.mockResolvedValue(createHash('sha256').update(PIXELS).digest('hex'));
+
+      await runComment('PROJ-1', { text: 'see', noWiki: true, attachMedia: [file], json: true });
+
+      expect(hashAttachmentMock).toHaveBeenCalledWith(content(OLD_RED.id));
+      expect(uploadAttachmentMock).not.toHaveBeenCalled();
+      expect(addCommentMock.mock.calls[0][1]).toContain('[^red.png]');
+      const parsed = JSON.parse(writes.join(''));
+      expect(parsed.attachments).toEqual(['red.png']);
+      expect(parsed.reusedAttachments).toEqual([OLD_RED]);
+    });
+
+    it('never rolls back a reused attachment when posting fails', async () => {
+      fetchIssueAttachmentsMock.mockResolvedValue([{ ...OLD_RED, size: PIXELS.length, content: content(OLD_RED.id) }]);
+      hashAttachmentMock.mockResolvedValue(createHash('sha256').update(PIXELS).digest('hex'));
+      addCommentMock.mockRejectedValue(new Error('add boom'));
+
+      await expect(runComment('PROJ-1', { text: 'see', noWiki: true, attach: [file] })).rejects.toThrow('add boom');
+
+      expect(deleteAttachmentMock).not.toHaveBeenCalled();
+    });
+
+    it('human output prints one line per reused attachment', async () => {
+      fetchIssueAttachmentsMock.mockResolvedValue([{ ...OLD_RED, size: PIXELS.length, content: content(OLD_RED.id) }]);
+      hashAttachmentMock.mockResolvedValue(createHash('sha256').update(PIXELS).digest('hex'));
+
+      await runComment('PROJ-1', { text: 'see', noWiki: true, attach: [file] });
+
+      expect(logs).toContain('  reused attachment red.png (100) (identical file already on the issue, not uploaded)');
+    });
   });
 });

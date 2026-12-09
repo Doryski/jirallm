@@ -12,6 +12,7 @@ const { mockLoadProfile, mockFindOrgsByProjectKey } = vi.hoisted(() => ({
 vi.mock('../../lib/config.js', () => ({
   loadProfile: mockLoadProfile,
   findOrgsByProjectKey: mockFindOrgsByProjectKey,
+  listOrgs: vi.fn(() => ['acme', 'other']),
   readConfig: vi.fn(() => ({ orgs: {} })),
 }));
 
@@ -94,11 +95,22 @@ describe('runVersions', () => {
     expect(logs).toEqual(['No versions found.']);
   });
 
-  it('emits raw array as JSON', async () => {
-    const versions = [{ id: '1', name: '1.0', released: true }];
-    listVersionsMock.mockResolvedValue(versions);
+  const rawVersions = [
+    { id: '1', name: '1.0', released: true, archived: false, releaseDate: '2026-01-01', description: 'First', projectId: 10 },
+  ];
+
+  it('emits slim versions as JSON by default', async () => {
+    listVersionsMock.mockResolvedValue(rawVersions);
     await runVersions({ org: 'acme', json: true });
-    expect(JSON.parse(writes.join(''))).toEqual(versions);
+    expect(JSON.parse(writes.join(''))).toEqual([
+      { id: '1', name: '1.0', released: true, archived: false },
+    ]);
+  });
+
+  it('emits the raw Jira objects with --raw', async () => {
+    listVersionsMock.mockResolvedValue(rawVersions);
+    await runVersions({ org: 'acme', json: true, raw: true });
+    expect(JSON.parse(writes.join(''))).toEqual(rawVersions);
   });
 
   it('emits a JSON error object and sets exit code on failure', async () => {

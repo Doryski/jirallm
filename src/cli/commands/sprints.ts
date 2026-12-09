@@ -1,21 +1,23 @@
 import { loadOrgProfile } from '../../lib/config.js';
 import { JiraClient } from '../../lib/jiraClient.js';
+import { resolveOrg } from '../resolveOrg.js';
 import { printJson, shouldOutputJson } from '../jsonOutput.js';
 
 export type SprintsOptions = {
   boardId: string;
-  org: string;
+  org?: string;
   state?: 'active' | 'future' | 'closed';
   limit?: string;
   startAt?: string;
   json?: boolean;
+  pick?: string;
 };
 
 export async function runSprints(opts: SprintsOptions): Promise<void> {
   const boardId = parseInt(opts.boardId, 10);
   if (Number.isNaN(boardId)) throw new Error(`Invalid board ID: ${opts.boardId}`);
 
-  const profile = await loadOrgProfile({ org: opts.org });
+  const profile = await loadOrgProfile({ org: resolveOrg(undefined, opts.org) });
   const client = new JiraClient(profile.config, profile.apiToken);
 
   const page = await client.listSprints(boardId, {
@@ -25,7 +27,7 @@ export async function runSprints(opts: SprintsOptions): Promise<void> {
   });
 
   if (shouldOutputJson(opts)) {
-    printJson(page);
+    printJson(page, opts);
     return;
   }
 

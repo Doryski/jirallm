@@ -172,8 +172,7 @@ export async function loadOrgProfile(
   const orgName = opts.org;
   if (!orgName) {
     throw new Error(
-      'No --org provided and the issue key prefix did not match a configured project. ' +
-        'Pass --org or run `jirallm init`.'
+      'No org could be resolved. Pass --org <name>, or run `jirallm init` to configure one.'
     );
   }
 

@@ -1,3 +1,14 @@
+import { isMediaMarkerLine } from './adfMedia.js';
+
+export function stripLeadingBlankLines(text: string): string {
+  return text.replace(/^(?:[^\S\n]*\n)+/, '');
+}
+
+function endsWithMediaMarker(text: string, position: number): boolean {
+  const before = text.slice(0, position).trimEnd();
+  return isMediaMarkerLine(before.slice(before.lastIndexOf('\n') + 1));
+}
+
 export function isInsideCodeFence(text: string, position: number): boolean {
   const before = text.slice(0, position);
   const fenceMatches = before.match(/^```/gm);
@@ -22,7 +33,7 @@ export function findSafeSplitIndex(text: string, maxChars: number): number {
       const idx = text.lastIndexOf(sep, searchEnd);
       if (idx <= maxChars * 0.4) break;
       const splitAt = preserveSeparator(sep) ? idx + 2 : idx + sep.length;
-      if (!isInsideCodeFence(text, splitAt)) return splitAt;
+      if (!isInsideCodeFence(text, splitAt) && !endsWithMediaMarker(text, splitAt)) return splitAt;
       searchEnd = idx - 1;
     }
   }
@@ -44,7 +55,7 @@ export function startsWithBlockElement(text: string): boolean {
 export function rebalanceLeadIns(chunks: string[]): string[] {
   for (let i = 0; i < chunks.length - 1; i++) {
     const cur = chunks[i].replace(/\s+$/, '');
-    const next = chunks[i + 1].replace(/^\s+/, '');
+    const next = stripLeadingBlankLines(chunks[i + 1]);
     const lastBlankIdx = cur.lastIndexOf('\n\n');
     const tail = lastBlankIdx === -1 ? cur : cur.slice(lastBlankIdx + 2);
     const tailTrim = tail.trim();
@@ -73,7 +84,7 @@ export function splitIntoChunks(body: string, maxChars: number): string[] {
   while (remaining.length > maxChars) {
     const splitIdx = findSafeSplitIndex(remaining, maxChars);
     chunks.push(remaining.slice(0, splitIdx).trimEnd());
-    remaining = remaining.slice(splitIdx).trimStart();
+    remaining = stripLeadingBlankLines(remaining.slice(splitIdx));
   }
   if (remaining.length > 0) chunks.push(remaining);
   return rebalanceLeadIns(chunks);

@@ -2,11 +2,14 @@ import { loadProfile } from '../../lib/config.js';
 import { JiraClient, type JiraVersion } from '../../lib/jiraClient.js';
 import { resolveOrg } from '../resolveOrg.js';
 import { printJson, shouldOutputJson } from '../jsonOutput.js';
+import { slimVersion } from '../../lib/slimMeta.js';
 
 export type VersionsOptions = {
   org?: string;
   project?: string;
   json?: boolean;
+  pick?: string;
+  raw?: boolean;
 };
 
 export type VersionStatus = 'archived' | 'released' | 'unreleased';
@@ -31,7 +34,7 @@ function formatVersion(version: JiraVersion): string {
 
 export async function runVersions(opts: VersionsOptions): Promise<void> {
   try {
-    const org = resolveOrg(undefined, opts.org, opts.project ?? '');
+    const org = resolveOrg(undefined, opts.org, opts.project);
     const profile = await loadProfile({ org, project: opts.project });
     const client = new JiraClient(profile.config, profile.apiToken);
 
@@ -39,7 +42,7 @@ export async function runVersions(opts: VersionsOptions): Promise<void> {
     const versions = await client.listVersions(projectKey);
 
     if (shouldOutputJson(opts)) {
-      printJson(versions);
+      printJson(opts.raw ? versions : versions.map(slimVersion), opts);
       return;
     }
 

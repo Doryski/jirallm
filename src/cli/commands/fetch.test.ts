@@ -12,6 +12,7 @@ vi.mock('../../lib/config.js', () => ({
     if (projectKey === 'NONE') return [];
     return ['solo'];
   }),
+  listOrgs: vi.fn(() => ['solo', 'orgA', 'orgB']),
 }));
 
 import { loadProfile } from '../../lib/config.js';
@@ -20,16 +21,47 @@ const loadProfileMock = vi.mocked(loadProfile);
 const fetchIssueDetailsMock = vi.fn();
 const fetchIssueSubtasksMock = vi.fn();
 const fetchIssueRawMock = vi.fn();
+const listFieldsMock = vi.fn();
 vi.mock('../../lib/jiraClient.js', () => ({
   JiraClient: class {
     fetchIssueDetails = fetchIssueDetailsMock;
     fetchIssueSubtasks = fetchIssueSubtasksMock;
     fetchIssueRaw = fetchIssueRawMock;
+    listFields = listFieldsMock;
   },
 }));
 
 import { runFetch } from './fetch.js';
 import { resolveFieldSet } from '../../lib/exportFields.js';
+import { projectIssueFields } from '../../lib/fieldProjection.js';
+
+const CATALOG = [
+  { id: 'summary', name: 'Summary', custom: false, schema: { type: 'string' } },
+  {
+    id: 'customfield_10016',
+    name: 'Story Points',
+    custom: true,
+    schema: { type: 'number', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:float' },
+  },
+  {
+    id: 'customfield_10050',
+    name: 'Team',
+    custom: true,
+    schema: { type: 'option', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:select' },
+  },
+  {
+    id: 'customfield_10060',
+    name: 'Team',
+    custom: true,
+    schema: { type: 'string', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:textfield' },
+  },
+  {
+    id: 'customfield_10070',
+    name: 'Acceptance Criteria',
+    custom: true,
+    schema: { type: 'string', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:textarea' },
+  },
+];
 
 const DEFAULT_FIELD_IDS = resolveFieldSet(undefined, {}).jiraFieldIds;
 
@@ -61,6 +93,8 @@ beforeEach(() => {
   fetchIssueSubtasksMock.mockReset();
   fetchIssueSubtasksMock.mockResolvedValue([]);
   fetchIssueRawMock.mockReset();
+  listFieldsMock.mockReset();
+  listFieldsMock.mockResolvedValue([...CATALOG]);
   loadProfileMock.mockClear();
   loadProfileMock.mockResolvedValue({
     config: { baseUrl: 'https://x', userEmail: 'u@x', projectKey: 'PROJ' },
@@ -105,7 +139,7 @@ describe('runFetch', () => {
   it('emits full task data JSON when --json', async () => {
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     await runFetch({ issueKey: 'PROJ-1', org: 'acme', json: true });
-    expect(JSON.parse(writes.join(''))).toEqual(FAKE_DATA);
+    expect(JSON.parse(writes.join(''))).toEqual({ ...FAKE_DATA, url: 'https://x/browse/PROJ-1' });
   });
 
   it('carries the parent issueType and priority through to the --json output (issue #22)', async () => {
@@ -167,6 +201,7 @@ describe('runFetch', () => {
     await runFetch({ issueKey: 'PROJ-1', org: 'acme' });
     const out = logs.join('\n');
     expect(out).toContain('PROJ-1 — A task');
+    expect(out).toContain('URL:      https://x/browse/PROJ-1');
     expect(out).toContain('Status:   In Progress');
     expect(out).toContain('Assignee: Jane');
     expect(out).toContain('Sprint:   S42');
@@ -362,6 +397,116 @@ describe('runFetch', () => {
     expect(fetchIssueDetailsMock).not.toHaveBeenCalled();
   });
 
+  describe('--pick', () => {
+    beforeEach(() => {
+      Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    });
+
+    it('prints a single string path raw and implies JSON on a TTY', async () => {
+      await runFetch({ issueKey: 'PROJ-1', org: 'acme', pick: 'url' });
+      expect(writes.join('')).toBe('https://x/browse/PROJ-1\n');
+      expect(logs).toEqual([]);
+    });
+
+    it('prints several paths as an object keyed by path', async () => {
+      await runFetch({ issueKey: 'PROJ-1', org: 'acme', pick: 'key,url' });
+      expect(JSON.parse(writes.join(''))).toEqual({ key: 'PROJ-1', url: 'https://x/browse/PROJ-1' });
+    });
+
+    it('applies to the --raw output', async () => {
+      fetchIssueRawMock.mockResolvedValue({ key: 'PROJ-1', fields: { labels: ['a', 'b'] } });
+      await runFetch({ issueKey: 'PROJ-1', org: 'acme', raw: true, pick: 'fields.labels' });
+      expect(JSON.parse(writes.join(''))).toEqual(['a', 'b']);
+    });
+
+    it('applies to the --rendered output', async () => {
+      fetchIssueRawMock.mockResolvedValue({ key: 'PROJ-1', renderedFields: { description: '<p>hi</p>' } });
+      await runFetch({ issueKey: 'PROJ-1', org: 'acme', rendered: true, pick: 'renderedFields.description' });
+      expect(writes.join('')).toBe('<p>hi</p>\n');
+    });
+
+    it('applies to the --expand output', async () => {
+      fetchIssueRawMock.mockResolvedValue({ key: 'PROJ-1', changelog: { total: 3 } });
+      await runFetch({ issueKey: 'PROJ-1', org: 'acme', expand: 'changelog', pick: 'changelog.total' });
+      expect(writes.join('')).toBe('3\n');
+    });
+  });
+
+  describe('ad-hoc custom fields from the Jira field catalog', () => {
+    const fetchArgs = () => fetchIssueDetailsMock.mock.calls[0][1];
+
+    it('resolves "+Story Points" by display name and keys it by the token', async () => {
+      Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+      await runFetch({ issueKey: 'PROJ-1', org: 'acme', json: true, fields: '+Story Points' });
+      expect(listFieldsMock).toHaveBeenCalledTimes(1);
+      expect(fetchArgs().customFieldDefs).toEqual({
+        'Story Points': { id: 'customfield_10016', type: 'number' },
+      });
+      expect(fetchArgs().jiraFieldIds).toContain('customfield_10016');
+    });
+
+    it('resolves "+customfield_N" by id', async () => {
+      Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+      await runFetch({ issueKey: 'PROJ-1', org: 'acme', json: true, fields: '+customfield_10050' });
+      expect(fetchArgs().customFieldDefs).toEqual({
+        customfield_10050: { id: 'customfield_10050', type: 'select' },
+      });
+      expect(fetchArgs().jiraFieldIds).toContain('customfield_10050');
+    });
+
+    it('rejects a display name shared by several fields and lists their ids', async () => {
+      const run = runFetch({ issueKey: 'PROJ-1', org: 'acme', json: true, fields: '+Team' });
+      await expect(run).rejects.toThrow(/Ambiguous field.*"customfield_10050", "customfield_10060"/);
+      expect(fetchIssueDetailsMock).not.toHaveBeenCalled();
+    });
+
+    it('rejects an unknown name with a catalog-based suggestion', async () => {
+      const run = runFetch({ issueKey: 'PROJ-1', org: 'acme', json: true, fields: '+Story Pointz' });
+      await expect(run).rejects.toThrow(/Unknown field "Story Pointz".*Story Points/s);
+      expect(fetchIssueDetailsMock).not.toHaveBeenCalled();
+    });
+
+    it('does not read the field catalog when every name is known', async () => {
+      Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+      await runFetch({ issueKey: 'PROJ-1', org: 'acme', json: true, fields: '+priority,-labels' });
+      expect(listFieldsMock).not.toHaveBeenCalled();
+      expect(fetchArgs().customFieldDefs).toEqual({});
+    });
+
+    it('keeps the original unknown-field error when the catalog cannot be read', async () => {
+      listFieldsMock.mockRejectedValue(
+        Object.assign(new Error('boom'), { isJiraApiError: true, status: 403, statusText: 'Forbidden' })
+      );
+      const run = runFetch({ issueKey: 'PROJ-1', org: 'acme', json: true, fields: '+Story Points' });
+      await expect(run).rejects.toThrow(/Unknown field "Story Points".*HTTP 403 Forbidden/s);
+    });
+
+    it('projects an ADF textarea value as markdown under the token name', async () => {
+      Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+      await runFetch({
+        issueKey: 'PROJ-1',
+        org: 'acme',
+        json: true,
+        fields: '+Acceptance Criteria',
+      });
+      const { customFieldDefs } = fetchArgs();
+      expect(customFieldDefs).toEqual({
+        'Acceptance Criteria': { id: 'customfield_10070', type: 'scalar' },
+      });
+      const adf = {
+        type: 'doc',
+        version: 1,
+        content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Given a user' }] }],
+      };
+      const projected = projectIssueFields(
+        { customfield_10070: adf },
+        Object.keys(customFieldDefs),
+        { customFieldDefs }
+      );
+      expect(projected.customFields).toEqual({ 'Acceptance Criteria': 'Given a user' });
+    });
+  });
+
   it('still prints full data JSON in json mode with flags', async () => {
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     const rich = { ...FAKE_DATA, worklogs: [{ author: 'Wo', started: 's', timeSpent: '1h' }] };
@@ -370,6 +515,7 @@ describe('runFetch', () => {
     expect(JSON.parse(writes.join(''))).toEqual({
       ...rich,
       subtasks: [],
+      url: 'https://x/browse/PROJ-1',
     });
   });
 });

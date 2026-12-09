@@ -1,16 +1,15 @@
-import { loadOrgProfile } from '../../lib/config.js';
+import { findOrgsByProjectKey, listOrgs, loadOrgProfile } from '../../lib/config.js';
+import { extractProjectKeys, scopeJqlToProject } from '../../lib/jqlScope.js';
 import { JiraClient } from '../../lib/jiraClient.js';
 import type { JiraTaskData } from '../../lib/jiraClient.js';
 import {
-  BUILT_IN_FIELDS,
-  findUnknownFieldNames,
-  formatUnresolvedFieldNamesError,
   parseFieldsFlag,
   resolveFieldSet,
   SEARCH_ALWAYS_FETCH,
   SEARCH_DEFAULT_KEYS,
 } from '../../lib/exportFields.js';
 import type { CustomFieldDefs, FieldSelector, PresetName } from '../../lib/exportFields.js';
+import { assertFieldsKnownToJira, includeOnly } from '../../lib/fieldCatalog.js';
 import {
   COMMON_EPIC_FIELDS,
   PROJECTABLE_FIELDS,
@@ -31,8 +30,41 @@ export type SearchOptions = {
   nextPageToken?: string;
   fields?: string;
   descriptionFormat?: string;
+  project?: string;
   json?: boolean;
+  pick?: string;
 };
+
+type SearchScope = Pick<SearchOptions, 'jql' | 'org' | 'project'>;
+
+const uniqueOrgOwning = (projectKeys: string[]) => {
+  const orgs = new Set(projectKeys.flatMap((key) => findOrgsByProjectKey(key.toUpperCase())));
+  return orgs.size === 1 ? [...orgs][0] : undefined;
+};
+
+function unresolvedSearchOrgMessage(jql: string, orgs: string[]): string {
+  if (orgs.length === 0) return 'No orgs configured. Run `jirallm init` to add one.';
+  return (
+    `Cannot tell which org to search for JQL "${jql}". Configured orgs: ${orgs.join(', ')}. ` +
+    'Pass --org <name>, or -P <project> to scope the query to a configured project.'
+  );
+}
+
+function resolveSearchOrg({ jql, org, project }: SearchScope): string {
+  if (org) return org;
+  const fromProject = project ? uniqueOrgOwning([project]) : undefined;
+  if (fromProject) return fromProject;
+  const fromJql = uniqueOrgOwning(extractProjectKeys(jql));
+  if (fromJql) return fromJql;
+  const orgs = listOrgs();
+  if (orgs.length === 1) return orgs[0];
+  throw new Error(unresolvedSearchOrgMessage(jql, orgs));
+}
+
+export function resolveSearchContext(scope: SearchScope) {
+  const jql = scope.project ? scopeJqlToProject(scope.jql, scope.project) : scope.jql;
+  return { org: resolveSearchOrg(scope), jql };
+}
 
 export type SearchRow = Partial<Omit<JiraTaskData, 'key' | 'title'>> & {
   key: string;
@@ -150,101 +182,6 @@ function formatDescriptionOverriddenWarning(): string {
     'built-in issue description — rows carry that custom field under `customFields.description` ' +
     'and no rendered description. Rename that custom-field key in the org config to free the name.'
   );
-}
-
-type FieldCatalogEntry = { id: string; name?: string };
-type FieldAlias = { token: string; ids: string[] };
-type CatalogRead = { entries: FieldCatalogEntry[]; problem?: string };
-
-const WILDCARD_FIELD_IDS = ['*all', '*navigable'] as const;
-const WILDCARD_FIELD_ID_SET: ReadonlySet<string> = new Set(WILDCARD_FIELD_IDS);
-
-const includeOnly = (selector: FieldSelector | undefined) =>
-  selector ? { ...selector, exclude: [] } : undefined;
-
-const isCatalogEntry = (value: unknown): value is FieldCatalogEntry => {
-  if (typeof value !== 'object' || value === null) return false;
-  return 'id' in value && typeof value.id === 'string';
-};
-
-async function readFieldCatalog(client: JiraClient): Promise<CatalogRead> {
-  try {
-    const response: unknown = await client.listFields();
-    if (!Array.isArray(response)) return { entries: [], problem: 'unexpected response shape' };
-    const entries = response.filter(isCatalogEntry);
-    if (entries.length === 0) return { entries, problem: 'it listed no usable fields' };
-    return { entries };
-  } catch (err) {
-    return { entries: [], problem: err instanceof Error ? err.message : String(err) };
-  }
-}
-
-const isFriendlyFieldName = (token: string, customFieldDefs: CustomFieldDefs) => {
-  const lowered = token.toLowerCase();
-  const names = [...BUILT_IN_FIELDS, ...Object.keys(customFieldDefs)];
-  return names.some((name) => name.toLowerCase() === lowered);
-};
-
-const findIdsForAlias = (token: string, catalog: readonly FieldCatalogEntry[]) => {
-  const lowered = token.toLowerCase();
-  const byId = catalog.filter((field) => field.id.toLowerCase() === lowered);
-  const matches = byId.length > 0 ? byId : catalog.filter((f) => f.name?.toLowerCase() === lowered);
-  return matches.map((field) => field.id);
-};
-
-function formatAlias({ token, ids }: FieldAlias): string {
-  if (ids.length === 1) return `"${token}" → "${ids[0]}"`;
-  const quoted = ids.map((id) => `"${id}"`).join(', ');
-  return `"${token}" → ${quoted} (${ids.length} fields share that name — pick one)`;
-}
-
-function formatFieldNamesNotIdsError(aliases: readonly FieldAlias[]): string {
-  const label = aliases.length > 1 ? 'fields' : 'field';
-  const quoted = aliases.map(({ token }) => `"${token}"`).join(', ');
-  const listed = aliases.map(formatAlias).join(', ');
-  return (
-    `Unknown ${label} ${quoted}. \`search\` matches raw Jira field IDs, not display names — ` +
-    `pass the id instead: ${listed}.`
-  );
-}
-
-async function assertFieldsKnownToJira(
-  client: JiraClient,
-  selector: FieldSelector | undefined,
-  customFieldDefs: CustomFieldDefs
-): Promise<void> {
-  const unknown = findUnknownFieldNames(includeOnly(selector), customFieldDefs).filter(
-    (name) => !WILDCARD_FIELD_ID_SET.has(name.toLowerCase()) && name !== DESCRIPTION_KEY
-  );
-  if (unknown.length === 0) return;
-
-  const { entries, problem } = await readFieldCatalog(client);
-  if (problem) {
-    console.warn(
-      `Warning: could not verify --fields against this Jira instance (${problem}) — ` +
-        'proceeding without checking the requested field names.'
-    );
-    return;
-  }
-
-  const catalogIds = entries.map((field) => field.id);
-  const unresolved = unknown.filter((name) => !catalogIds.includes(name));
-  if (unresolved.length === 0) return;
-
-  const aliases = unresolved
-    .filter((token) => !isFriendlyFieldName(token, customFieldDefs))
-    .map((token) => ({ token, ids: findIdsForAlias(token, entries) }))
-    .filter(({ ids }) => ids.length > 0);
-  const aliased = new Set(aliases.map(({ token }) => token));
-  const unmatched = unresolved.filter((name) => !aliased.has(name));
-
-  const messages = [
-    aliases.length > 0 ? formatFieldNamesNotIdsError(aliases) : '',
-    unmatched.length > 0
-      ? formatUnresolvedFieldNamesError(unmatched, catalogIds, customFieldDefs)
-      : '',
-  ].filter(Boolean);
-  throw new Error(messages.join('\n'));
 }
 
 const SUBTASKS_KEY = 'subtasks';
@@ -396,7 +333,8 @@ function buildRow(
 
 export async function runSearch(opts: SearchOptions): Promise<void> {
   const descriptionFormat = parseDescriptionFormat(opts.descriptionFormat);
-  const profile = await loadOrgProfile({ org: opts.org });
+  const { org, jql } = resolveSearchContext(opts);
+  const profile = await loadOrgProfile({ org });
   const client = new JiraClient(profile.config, profile.apiToken);
 
   const customFieldDefs = profile.org.export?.customFieldDefs ?? {};
@@ -429,7 +367,7 @@ export async function runSearch(opts: SearchOptions): Promise<void> {
   const ctx = await resolveProjectionContext(client, friendlyKeys, customFieldDefs);
   const limit = opts.limit ? parseInt(opts.limit, 10) : 50;
 
-  const page = await client.searchIssues(opts.jql, {
+  const page = await client.searchIssues(jql, {
     fields: withAttachmentField(
       withDiscoveredIds(jiraFieldIds, friendlyKeys, ctx),
       rendersDescription
@@ -446,7 +384,7 @@ export async function runSearch(opts: SearchOptions): Promise<void> {
   );
 
   if (shouldOutputJson(opts)) {
-    printJson({ issues: rows, nextPageToken: page.nextPageToken, isLast: page.isLast });
+    printJson({ issues: rows, nextPageToken: page.nextPageToken, isLast: page.isLast }, opts);
     return;
   }
 

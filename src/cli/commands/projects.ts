@@ -1,17 +1,21 @@
 import { loadOrgProfile } from '../../lib/config.js';
 import { JiraClient } from '../../lib/jiraClient.js';
+import { resolveOrg } from '../resolveOrg.js';
 import { printJson, shouldOutputJson } from '../jsonOutput.js';
+import { slimProject } from '../../lib/slimMeta.js';
 
 export type ProjectsOptions = {
-  org: string;
+  org?: string;
   query?: string;
   limit?: string;
   startAt?: string;
   json?: boolean;
+  pick?: string;
+  raw?: boolean;
 };
 
 export async function runProjects(opts: ProjectsOptions): Promise<void> {
-  const profile = await loadOrgProfile({ org: opts.org });
+  const profile = await loadOrgProfile({ org: resolveOrg(undefined, opts.org) });
   const client = new JiraClient(profile.config, profile.apiToken);
 
   const page = await client.listProjects({
@@ -21,7 +25,7 @@ export async function runProjects(opts: ProjectsOptions): Promise<void> {
   });
 
   if (shouldOutputJson(opts)) {
-    printJson(page);
+    printJson(opts.raw ? page : { ...page, values: page.values.map(slimProject) }, opts);
     return;
   }
 

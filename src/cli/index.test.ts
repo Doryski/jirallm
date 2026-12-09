@@ -26,6 +26,7 @@ const runComponentsMock = vi.fn();
 const runVersionsMock = vi.fn();
 const runFieldsMock = vi.fn();
 const runLinkTypesMock = vi.fn();
+const runProjectMetaMock = vi.fn();
 const runMeMock = vi.fn();
 const runUsersMock = vi.fn();
 const runFetchMock = vi.fn();
@@ -65,8 +66,19 @@ vi.mock('./commands/comment.js', () => ({
   runDeleteComment: (...a: unknown[]) => runDeleteCommentMock(...a),
 }));
 vi.mock('./commands/board.js', () => ({ runBoardIssues: (...a: unknown[]) => runBoardIssuesMock(...a) }));
-vi.mock('./commands/transition.js', () => ({ runTransition: (...a: unknown[]) => runTransitionMock(...a) }));
+vi.mock('./commands/transition.js', async () => ({
+  ...(await vi.importActual<typeof import('./commands/transition.js')>('./commands/transition.js')),
+  runTransition: (...a: unknown[]) => runTransitionMock(...a),
+}));
 vi.mock('./commands/worklog.js', () => ({ runWorklog: (...a: unknown[]) => runWorklogMock(...a) }));
+const runWorklogListMock = vi.fn();
+const runDeleteWorklogMock = vi.fn();
+const runEditWorklogMock = vi.fn();
+vi.mock('./commands/worklogManage.js', () => ({
+  runWorklogList: (...a: unknown[]) => runWorklogListMock(...a),
+  runDeleteWorklog: (...a: unknown[]) => runDeleteWorklogMock(...a),
+  runEditWorklog: (...a: unknown[]) => runEditWorklogMock(...a),
+}));
 vi.mock('./commands/search.js', () => ({ runSearch: (...a: unknown[]) => runSearchMock(...a) }));
 vi.mock('./commands/projects.js', () => ({ runProjects: (...a: unknown[]) => runProjectsMock(...a) }));
 vi.mock('./commands/boards.js', () => ({ runBoards: (...a: unknown[]) => runBoardsMock(...a) }));
@@ -76,6 +88,7 @@ vi.mock('./commands/components.js', () => ({ runComponents: (...a: unknown[]) =>
 vi.mock('./commands/versions.js', () => ({ runVersions: (...a: unknown[]) => runVersionsMock(...a) }));
 vi.mock('./commands/fields.js', () => ({ runFields: (...a: unknown[]) => runFieldsMock(...a) }));
 vi.mock('./commands/linktypes.js', () => ({ runLinkTypes: (...a: unknown[]) => runLinkTypesMock(...a) }));
+vi.mock('./commands/projectMeta.js', () => ({ runProjectMeta: (...a: unknown[]) => runProjectMetaMock(...a) }));
 vi.mock('./commands/me.js', () => ({ runMe: (...a: unknown[]) => runMeMock(...a) }));
 vi.mock('./commands/users.js', () => ({ runUsers: (...a: unknown[]) => runUsersMock(...a) }));
 vi.mock('./commands/fetch.js', () => ({ runFetch: (...a: unknown[]) => runFetchMock(...a) }));
@@ -345,6 +358,41 @@ describe('worklog command wiring', () => {
   });
 });
 
+describe('worklog:ls / worklog:rm / worklog:edit wiring', () => {
+  it('worklog:ls maps <issue-key> and its flags', async () => {
+    await run(['worklog:ls', 'PROJ-1', '-o', 'acme', '--mine', '--pick', 'worklogs[].id']);
+    expect(argAt(runWorklogListMock, 0)).toBe('PROJ-1');
+    expect(argAt(runWorklogListMock, 1)).toMatchObject({ org: 'acme', mine: true, pick: 'worklogs[].id' });
+  });
+
+  it('worklog:rm maps both positionals plus --yes and --dry-run', async () => {
+    await run(['worklog:rm', 'PROJ-1', '10042', '-y', '--dry-run', '--json']);
+    expect(argAt(runDeleteWorklogMock, 0)).toBe('PROJ-1');
+    expect(argAt(runDeleteWorklogMock, 1)).toBe('10042');
+    expect(argAt(runDeleteWorklogMock, 2)).toMatchObject({ yes: true, dryRun: true, json: true });
+  });
+
+  it('worklog:edit maps [duration], --started, -d and --no-wiki', async () => {
+    await run([
+      'worklog:edit', 'PROJ-1', '10042', '1h 30m',
+      '--started', '2026-05-23T09:00:00Z', '-d', '**x**', '--no-wiki',
+    ]);
+    expect(argAt(runEditWorklogMock, 0)).toBe('PROJ-1');
+    expect(argAt(runEditWorklogMock, 1)).toBe('10042');
+    expect(argAt(runEditWorklogMock, 2)).toMatchObject({
+      duration: '1h 30m',
+      started: '2026-05-23T09:00:00Z',
+      description: '**x**',
+      noWiki: true,
+    });
+  });
+
+  it('worklog:edit defaults noWiki to false and leaves duration unset', async () => {
+    await run(['worklog:edit', 'PROJ-1', '10042', '-d', 'note']);
+    expect(argAt(runEditWorklogMock, 2)).toMatchObject({ noWiki: false, duration: undefined });
+  });
+});
+
 describe('search command wiring', () => {
   it('aliases --next-page-token onto cursor and drops nextPageToken', async () => {
     await run(['search', 'project = PROJ', '-o', 'acme', '--next-page-token', 'tok']);
@@ -372,6 +420,11 @@ describe('search command wiring', () => {
     await run(['search', 'project = PROJ', '--fields', '+description']);
     expect(firstArg(runSearchMock)).not.toHaveProperty('descriptionFormat');
   });
+
+  it('maps -P onto project', async () => {
+    await run(['search', 'status = Open', '-P', 'PROJ']);
+    expect(firstArg(runSearchMock)).toMatchObject({ jql: 'status = Open', project: 'PROJ' });
+  });
 });
 
 describe('transition command wiring', () => {
@@ -383,10 +436,26 @@ describe('transition command wiring', () => {
     );
   });
 
-  it('exits when neither --to nor --list is provided', async () => {
+  it('maps the [status] positional onto to', async () => {
+    await run(['transition', 'PROJ-1', 'QA Testing']);
+    expect(runTransitionMock).toHaveBeenCalledWith('PROJ-1', expect.objectContaining({ to: 'QA Testing' }));
+  });
+
+  it('accepts the positional and --to together when they name the same status', async () => {
+    await run(['transition', 'PROJ-1', 'qa testing', '--to', 'QA Testing']);
+    expect(runTransitionMock).toHaveBeenCalledWith('PROJ-1', expect.objectContaining({ to: 'QA Testing' }));
+  });
+
+  it('rejects a positional status that conflicts with --to', async () => {
+    await expect(run(['transition', 'PROJ-1', 'Done', '--to', 'In Review'])).rejects.toThrow('exit:1');
+    expect(runTransitionMock).not.toHaveBeenCalled();
+    expect(errs.join('\n')).toContain('Conflicting target statuses');
+  });
+
+  it('exits when neither a status nor --list is provided', async () => {
     await expect(run(['transition', 'PROJ-1'])).rejects.toThrow('exit:1');
     expect(runTransitionMock).not.toHaveBeenCalled();
-    expect(errs.join('\n')).toContain('Either --to');
+    expect(errs.join('\n')).toContain('Either a target status');
   });
 });
 
@@ -482,6 +551,11 @@ describe('auth command wiring', () => {
     expect(runAuthListMock).toHaveBeenCalledTimes(1);
   });
 
+  it('auth list maps --json', async () => {
+    await run(['auth', 'list', '--json']);
+    expect(firstArg(runAuthListMock)).toMatchObject({ json: true });
+  });
+
   it('auth status passes the org string', async () => {
     await run(['auth', 'status', '-o', 'acme']);
     expect(runAuthStatusMock).toHaveBeenCalledWith('acme');
@@ -491,6 +565,16 @@ describe('auth command wiring', () => {
 describe('orgs command wiring', () => {
   it('orgs list maps --json', async () => {
     await run(['orgs', 'list', '--json']);
+    expect(firstArg(runOrgsListMock)).toMatchObject({ json: true });
+  });
+
+  it('bare orgs lists the orgs', async () => {
+    await run(['orgs']);
+    expect(runOrgsListMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('bare orgs forwards --json to the list', async () => {
+    await run(['orgs', '--json']);
     expect(firstArg(runOrgsListMock)).toMatchObject({ json: true });
   });
 
@@ -596,6 +680,33 @@ describe('list-style command wiring', () => {
     expect(firstArg(runLinkTypesMock)).toMatchObject({ org: 'acme' });
   });
 
+  it.each([
+    ['issuetypes', runIssueTypesMock],
+    ['components', runComponentsMock],
+    ['versions', runVersionsMock],
+    ['fields', runFieldsMock],
+    ['linktypes', runLinkTypesMock],
+    ['projects', runProjectsMock],
+  ] as const)('%s passes --raw through', async (name, mock) => {
+    await run([name, '--raw', '--json']);
+    expect(firstArg(mock)).toMatchObject({ raw: true, json: true });
+  });
+
+  it('project:meta maps <project-key>, -o, -t and --pick', async () => {
+    await run(['project:meta', 'PROJ', '-o', 'acme', '-t', 'Bug', '--pick', 'requiredFields']);
+    expect(firstArg(runProjectMetaMock)).toMatchObject({
+      projectKey: 'PROJ',
+      org: 'acme',
+      type: 'Bug',
+      pick: 'requiredFields',
+    });
+  });
+
+  it('project:meta accepts --type and --json', async () => {
+    await run(['project:meta', 'PROJ', '--type', 'Task', '--json']);
+    expect(firstArg(runProjectMetaMock)).toMatchObject({ projectKey: 'PROJ', type: 'Task', json: true });
+  });
+
   it('me maps -o', async () => {
     await run(['me', '-o', 'acme']);
     expect(firstArg(runMeMock)).toMatchObject({ org: 'acme' });
@@ -680,6 +791,36 @@ describe('default export command', () => {
     listOrgsMock.mockReturnValue([]);
     await expect(run([])).rejects.toThrow('exit:0');
     expect(runInitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [['comment:add', 'PROJ-1', '-t', 'hi']],
+    [['comment:add', 'PROJ-1']],
+  ])('rejects unknown command %j with a did-you-mean instead of parsing it as an issue key', async (args) => {
+    await expect(run(args)).rejects.toThrow('exit:1');
+    expect(errs.join('\n')).toBe('Unknown command "comment:add". Did you mean "comment"?');
+    expect(resolveOrgInteractiveMock).not.toHaveBeenCalled();
+    expect(runCommentMock).not.toHaveBeenCalled();
+  });
+
+  it('suggests the closest command for a typo', async () => {
+    await expect(run(['serach', 'project = X'])).rejects.toThrow('exit:1');
+    expect(errs.join('\n')).toBe('Unknown command "serach". Did you mean "search"?');
+  });
+
+  it('still exports a lowercase issue key', async () => {
+    listOrgsMock.mockReturnValue(['acme']);
+    resolveOrgInteractiveMock.mockResolvedValue('acme');
+    loadProfileMock.mockResolvedValue({
+      config: { baseUrl: 'https://x', userEmail: 'u@x' },
+      org: {},
+      project: { key: 'PROJ' },
+      apiToken: 'tok',
+    });
+    await run(['proj-1', '--dry-run']);
+    expect(errs.join('\n')).not.toContain('Unknown command');
+    expect(resolveOrgInteractiveMock).toHaveBeenCalledWith(undefined, undefined, 'PROJ');
+    expect(logs.join('\n')).toContain('PROJ-1');
   });
 });
 
@@ -902,8 +1043,10 @@ describe('export credentials and host overrides', () => {
   });
 
   it('does not list --api-token in the help output', () => {
+    const exportHelp = buildProgram().commands.find((cmd) => cmd.name() === 'export')?.helpInformation();
     expect(buildProgram().helpInformation()).not.toContain('--api-token');
-    expect(buildProgram().helpInformation()).toContain('--token-stdin');
+    expect(exportHelp).not.toContain('--api-token');
+    expect(exportHelp).toContain('--token-stdin');
   });
 
   it('refuses a --base-url on another host than the org config when the token is the stored one', async () => {
@@ -1022,5 +1165,179 @@ describe('export video-frame bounds', () => {
     mockProfile();
     await run(['PROJ-123', '--dry-run']);
     expect(logs.join('\n')).toContain('enabled (fps=5, maxFrames=10)');
+  });
+});
+
+describe('shared output options', () => {
+  const commandPath = (cmd: Command): string => {
+    const parent = cmd.parent;
+    if (!parent?.parent) return cmd.name();
+    return `${commandPath(parent)} ${cmd.name()}`;
+  };
+
+  const leafCommands = (cmd: Command): Command[] =>
+    cmd.commands.length === 0 ? [cmd] : cmd.commands.flatMap(leafCommands);
+
+  const hasOption = (cmd: Command, long: string): boolean =>
+    cmd.options.some((option) => option.long === long);
+
+  const findCommand = (program: Command, path: string): Command | undefined =>
+    leafCommands(program).find((cmd) => commandPath(cmd) === path);
+
+  const READ_COMMANDS = [
+    'fetch',
+    'search',
+    'comment:ls',
+    'issuetypes',
+    'components',
+    'versions',
+    'fields',
+    'linktypes',
+    'projects',
+    'boards',
+    'sprints',
+    'board:issues',
+    'me',
+    'users',
+    'watchers',
+    'transition',
+    'orgs list',
+    'project:meta',
+    'worklog:ls',
+  ] as const;
+
+  it('registers --json on the root and on every leaf command', () => {
+    const program = buildProgram();
+    const missing = [program, ...leafCommands(program)]
+      .filter((cmd) => !hasOption(cmd, '--json'))
+      .map(commandPath);
+    expect(missing).toEqual([]);
+  });
+
+  it.each(READ_COMMANDS)('registers --pick on %s', (path) => {
+    const cmd = findCommand(buildProgram(), path);
+    expect(cmd && hasOption(cmd, '--pick')).toBe(true);
+  });
+
+  it.each(['comment:edit', 'comment:rm', 'edit'])('registers --keep-attachments on %s', (path) => {
+    const cmd = findCommand(buildProgram(), path);
+    expect(cmd && hasOption(cmd, '--keep-attachments')).toBe(true);
+    expect(cmd?.helpInformation()).toContain('--keep-attachments');
+  });
+
+  it('registers --pick on every read leaf', () => {
+    const program = buildProgram();
+    const missing = READ_COMMANDS.filter((path) => {
+      const cmd = findCommand(program, path);
+      return !cmd || !hasOption(cmd, '--pick');
+    });
+    expect(missing).toEqual([]);
+  });
+
+  it('accepts --pick on a read command', async () => {
+    await run(['fetch', 'PROJ-1', '--pick', 'key,fields.labels']);
+    expect(firstArg(runFetchMock)).toMatchObject({ issueKey: 'PROJ-1', pick: 'key,fields.labels' });
+  });
+
+  it('forwards --pick from comment:ls', async () => {
+    await run(['comment:ls', 'PROJ-1', '--pick', 'comments[].id']);
+    expect(runCommentListMock).toHaveBeenCalledWith('PROJ-1', expect.objectContaining({ pick: 'comments[].id' }));
+  });
+
+  it('forwards --pick from transition --list', async () => {
+    await run(['transition', 'PROJ-1', '--list', '--pick', 'transitions[].name']);
+    expect(runTransitionMock).toHaveBeenCalledWith('PROJ-1', expect.objectContaining({ list: true, pick: 'transitions[].name' }));
+  });
+
+  it('forwards --pick from orgs list', async () => {
+    await run(['orgs', 'list', '--pick', 'orgs[].name']);
+    expect(firstArg(runOrgsListMock)).toMatchObject({ pick: 'orgs[].name' });
+  });
+
+  it('accepts --json on commands that previously lacked it', async () => {
+    await run(['comment:rm', 'PROJ-1', '26215', '--yes', '--json']);
+    expect(runDeleteCommentMock).toHaveBeenCalledWith('PROJ-1', '26215', expect.objectContaining({ yes: true }));
+  });
+
+  const orgIsMandatory = (path: string): boolean | undefined =>
+    findCommand(buildProgram(), path)?.options.find((option) => option.long === '--org')?.mandatory;
+
+  it.each(['auth set', 'auth rm', 'auth status'])('keeps -o required on %s', (path) => {
+    expect(orgIsMandatory(path)).toBe(true);
+  });
+
+  it.each([
+    'fetch',
+    'search',
+    'boards',
+    'issuetypes',
+    'users',
+    'orgs rm',
+    'board:issues',
+    'projects',
+    'sprints',
+    'linktypes',
+    'me',
+  ])('keeps -o optional on %s', (path) => {
+    expect(orgIsMandatory(path)).toBe(false);
+  });
+});
+
+describe('help output', () => {
+  const allCommands = (cmd: Command): Command[] => [cmd, ...cmd.commands.flatMap(allCommands)];
+
+  const fullHelp = (cmd: Command): string => {
+    const chunks: string[] = [];
+    cmd.configureOutput({ writeOut: (text) => chunks.push(text) });
+    cmd.outputHelp();
+    return chunks.join('');
+  };
+
+  const exportCommand = (program: Command) => program.commands.find((cmd) => cmd.name() === 'export');
+
+  it('hides export-only options from the root help', () => {
+    const help = fullHelp(buildProgram());
+    expect(help).not.toContain('--token-stdin');
+    expect(help).not.toContain('--fps');
+    expect(help).not.toContain('--api-token');
+  });
+
+  it('keeps the root help under 3 KB', () => {
+    expect(Buffer.byteLength(fullHelp(buildProgram()))).toBeLessThan(3072);
+  });
+
+  it('lists the export options in export --help', () => {
+    const cmd = exportCommand(buildProgram());
+    const help = cmd ? fullHelp(cmd) : '';
+    expect(help).toContain('--token-stdin');
+    expect(help).toContain('--fps');
+  });
+
+  it('says --json only formats errors on commands that never print JSON', () => {
+    const commandPath = (cmd: Command): string =>
+      cmd.parent ? [commandPath(cmd.parent), cmd.name()].filter(Boolean).join(' ') : '';
+    const jsonDescription = (cmd: Command) =>
+      cmd.options.find((option) => option.long === '--json')?.description;
+    const errorsOnly = allCommands(buildProgram())
+      .filter((cmd) => jsonDescription(cmd)?.includes('only formats errors'))
+      .map(commandPath);
+    expect(errorsOnly).toEqual([
+      '',
+      'export',
+      'init',
+      'auth set',
+      'auth rm',
+      'auth status',
+      'orgs rm',
+      'orgs project rm',
+      'setup',
+    ]);
+  });
+
+  it('has no | jq example in any help text', () => {
+    const offenders = allCommands(buildProgram())
+      .filter((cmd) => fullHelp(cmd).includes('| jq'))
+      .map((cmd) => cmd.name());
+    expect(offenders).toEqual([]);
   });
 });

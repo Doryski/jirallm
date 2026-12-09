@@ -28,9 +28,12 @@ vi.mock('../../lib/jiraClient.js', () => ({
 }));
 
 import { stat } from 'fs/promises';
+import { loadOrgProfile, loadProfile } from '../../lib/config.js';
 import { runAttach, runAttachRemove } from './attach.js';
 
 const statMock = stat as unknown as ReturnType<typeof vi.fn>;
+const loadProfileMock = vi.mocked(loadProfile);
+const loadOrgProfileMock = vi.mocked(loadOrgProfile);
 
 let logs: string[];
 let writes: string[];
@@ -46,6 +49,8 @@ beforeEach(() => {
   getAttachmentMetaMock.mockReset();
   fetchIssueDetailsMock.mockReset();
   statMock.mockReset();
+  loadProfileMock.mockClear();
+  loadOrgProfileMock.mockClear();
   statMock.mockResolvedValue({ isFile: () => true });
 });
 
@@ -93,7 +98,11 @@ describe('runAttach', () => {
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     await runAttach({ issueKey: 'PROJ-1', files: ['./a.png'], json: true });
     const parsed = JSON.parse(writes.join(''));
-    expect(parsed).toEqual({ issueKey: 'PROJ-1', attachments: [created] });
+    expect(parsed).toEqual({
+      issueKey: 'PROJ-1',
+      issueUrl: 'https://x/browse/PROJ-1',
+      attachments: [created],
+    });
   });
 
   it('auto-emits JSON when stdout is not a TTY', async () => {
@@ -144,6 +153,7 @@ describe('runAttach', () => {
     const out = logs.join('\n');
     expect(out).toContain('Uploaded 1 attachment(s)');
     expect(out).toContain('[a1] a.png (10b)');
+    expect(logs).toContain('  https://x/browse/PROJ-1');
   });
 });
 
@@ -217,6 +227,25 @@ describe('runAttachRemove', () => {
     }));
     expect(deleteAttachmentMock).toHaveBeenCalledWith('200');
     expect(JSON.parse(writes.join(''))).toEqual({ attachmentId: '200', removed: true });
+  });
+
+  it('loads the project profile for an issue-key + filename target', async () => {
+    fetchIssueDetailsMock.mockResolvedValueOnce({
+      attachments: [{ id: '200', filename: 'report.pdf', url: 'u', size: 2 }],
+    });
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runAttachRemove({ target: 'PROJ-1', filename: 'report.pdf', json: true });
+    expect(loadProfileMock).toHaveBeenCalledWith({ org: 'solo', project: 'PROJ' });
+    expect(loadOrgProfileMock).not.toHaveBeenCalled();
+  });
+
+  it('errors without any Jira call when the issue key project is not configured', async () => {
+    loadProfileMock.mockRejectedValueOnce(new Error('Project "OTHER" is not configured in org "solo".'));
+    await expect(
+      runAttachRemove({ target: 'OTHER-1', filename: 'report.pdf', org: 'solo' })
+    ).rejects.toThrow('Project "OTHER" is not configured');
+    expect(fetchIssueDetailsMock).not.toHaveBeenCalled();
+    expect(deleteAttachmentMock).not.toHaveBeenCalled();
   });
 
   it('errors clearly, listing available filenames, for an issue-key target without a filename', async () => {

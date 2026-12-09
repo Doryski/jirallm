@@ -27,10 +27,19 @@ import {
 
 let logs: string[];
 let errors: string[];
+let writes: string[];
+const originalStdoutIsTTY = process.stdout.isTTY;
+
+function setStdoutTTY(value: boolean | undefined) {
+  Object.defineProperty(process.stdout, 'isTTY', { value, configurable: true });
+}
 
 beforeEach(() => {
   logs = [];
   errors = [];
+  writes = [];
+  setStdoutTTY(true);
+  vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => { writes.push(String(chunk)); return true; });
   vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(a.map(String).join(' ')); });
   vi.spyOn(console, 'error').mockImplementation((...a) => { errors.push(a.map(String).join(' ')); });
   vi.spyOn(process, 'exit').mockImplementation(((code?: number) => { throw new Error(`exit:${code ?? 0}`); }) as never);
@@ -40,6 +49,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  setStdoutTTY(originalStdoutIsTTY);
 });
 
 describe('detectInstallMethod', () => {
@@ -173,7 +183,7 @@ describe('runUpgrade', () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ version }), { status: 200 }));
     await runUpgrade({ check: true, json: true });
     expect(runInteractiveMock).not.toHaveBeenCalled();
-    expect(JSON.parse(logs.join('\n'))).toEqual({ current: version, latest: version, outdated: false });
+    expect(JSON.parse(writes.join(''))).toEqual({ current: version, latest: version, outdated: false });
   });
 
   it('--check --json when outdated: prints JSON and exits non-zero', async () => {
@@ -181,7 +191,16 @@ describe('runUpgrade', () => {
     const { version } = (await import('../../../package.json', { with: { type: 'json' } })).default as { version: string };
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ version: '99.0.0' }), { status: 200 }));
     await expect(runUpgrade({ check: true, json: true })).rejects.toThrow('exit:1');
-    expect(JSON.parse(logs.join('\n'))).toEqual({ current: version, latest: '99.0.0', outdated: true });
+    expect(JSON.parse(writes.join(''))).toEqual({ current: version, latest: '99.0.0', outdated: true });
+  });
+
+  it('--check prints JSON when stdout is not a TTY', async () => {
+    setEnv('/usr/local/lib/node_modules/jirallm/dist/cli/index.js', 'npm/10');
+    setStdoutTTY(false);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ version: '99.0.0' }), { status: 200 }));
+    await expect(runUpgrade({ check: true })).rejects.toThrow('exit:1');
+    expect(JSON.parse(writes.join(''))).toMatchObject({ latest: '99.0.0', outdated: true });
+    expect(logs.join('\n')).not.toContain('Current:');
   });
 
   it('--check --json emits no human-readable lines', async () => {

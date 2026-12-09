@@ -16,6 +16,7 @@ const { loadOrgProfileMock } = vi.hoisted(() => ({
 
 vi.mock('../../lib/config.js', () => ({
   loadOrgProfile: loadOrgProfileMock,
+  listOrgs: vi.fn(() => ['solo']),
 }));
 
 const getCurrentUserMock = vi.fn();
@@ -69,6 +70,12 @@ describe('runMe', () => {
     expect(logs.join('\n')).toContain('Display name: Jane');
     expect(logs.join('\n')).toContain('Account ID:   acc-1');
     expect(logs.join('\n')).toContain('Email:        jane@x');
+  });
+
+  it('falls back to the only configured org when -o is omitted', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runMe({});
+    expect(loadOrgProfileMock).toHaveBeenCalledWith({ org: 'solo' });
   });
 
   it('resolves without a project for a multi-project org (loadOrgProfile, no -P)', async () => {

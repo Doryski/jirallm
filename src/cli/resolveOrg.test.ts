@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { findOrgsMock, readConfigMock, selectMock } = vi.hoisted(() => ({
+const { findOrgsMock, listOrgsMock, readConfigMock, selectMock } = vi.hoisted(() => ({
+  listOrgsMock: vi.fn(),
   findOrgsMock: vi.fn(),
   readConfigMock: vi.fn(),
   selectMock: vi.fn(),
@@ -8,6 +9,7 @@ const { findOrgsMock, readConfigMock, selectMock } = vi.hoisted(() => ({
 
 vi.mock('../lib/config.js', () => ({
   findOrgsByProjectKey: findOrgsMock,
+  listOrgs: listOrgsMock,
   readConfig: readConfigMock,
 }));
 
@@ -28,6 +30,8 @@ function setTTY(value: boolean): void {
 beforeEach(() => {
   findOrgsMock.mockReset();
   readConfigMock.mockReset();
+  listOrgsMock.mockReset();
+  listOrgsMock.mockReturnValue(['a', 'b']);
   selectMock.mockReset();
   readConfigMock.mockReturnValue({ orgs: {} });
 });
@@ -47,14 +51,50 @@ describe('resolveOrg (sync)', () => {
     expect(resolveOrg(undefined, undefined, 'PROJ')).toBe('acme');
   });
 
-  it('throws on zero matches', () => {
+  it('throws on zero matches listing the configured orgs', () => {
     findOrgsMock.mockReturnValue([]);
-    expect(() => resolveOrg(undefined, undefined, 'PROJ')).toThrow(/not found/);
+    expect(() => resolveOrg(undefined, undefined, 'PROJ')).toThrow(
+      /Project "PROJ" not found.*Configured orgs: a, b.*--org/
+    );
   });
 
   it('throws on multiple matches', () => {
     findOrgsMock.mockReturnValue(['a', 'b']);
     expect(() => resolveOrg(undefined, undefined, 'PROJ')).toThrow(/multiple orgs/);
+  });
+
+  it('falls back to the only configured org when the project is unknown', () => {
+    findOrgsMock.mockReturnValue([]);
+    listOrgsMock.mockReturnValue(['solo']);
+    expect(resolveOrg(undefined, undefined, 'PROJ')).toBe('solo');
+  });
+
+  it.each([undefined, ''])('falls back to the only configured org for project key %j', (key) => {
+    listOrgsMock.mockReturnValue(['solo']);
+    expect(resolveOrg(undefined, undefined, key)).toBe('solo');
+    expect(findOrgsMock).not.toHaveBeenCalled();
+  });
+
+  it('asks for --org when no project key is given and several orgs exist', () => {
+    expect(() => resolveOrg(undefined, undefined)).toThrow(
+      /several orgs are configured\. Configured orgs: a, b\. Pass --org/
+    );
+  });
+
+  it('does not mention a project when none was given', () => {
+    expect(() => resolveOrg(undefined, undefined)).not.toThrow(/Project/);
+  });
+
+  it('points at init when no org is configured', () => {
+    listOrgsMock.mockReturnValue([]);
+    expect(() => resolveOrg(undefined, undefined)).toThrow(/No orgs configured.*jirallm init/);
+  });
+
+  it('reads the org list only on the fallback path', () => {
+    findOrgsMock.mockReturnValue(['acme']);
+    resolveOrg(undefined, undefined, 'PROJ');
+    resolveOrg(undefined, 'flag');
+    expect(listOrgsMock).not.toHaveBeenCalled();
   });
 });
 
@@ -75,6 +115,18 @@ describe('resolveOrgInteractive', () => {
     await expect(resolveOrgInteractive(undefined, undefined, 'PROJ')).rejects.toThrow(
       /jirallm init/
     );
+  });
+
+  it('falls back to the only configured org on zero matches', async () => {
+    findOrgsMock.mockReturnValue([]);
+    listOrgsMock.mockReturnValue(['solo']);
+    expect(await resolveOrgInteractive(undefined, undefined, 'PROJ')).toBe('solo');
+  });
+
+  it('falls back to the only configured org without a project key', async () => {
+    listOrgsMock.mockReturnValue(['solo']);
+    expect(await resolveOrgInteractive(undefined, undefined)).toBe('solo');
+    expect(findOrgsMock).not.toHaveBeenCalled();
   });
 
   it('prompts to select when multiple matches and TTY', async () => {

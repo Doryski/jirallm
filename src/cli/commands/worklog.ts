@@ -2,8 +2,10 @@ import { readFileSync } from 'fs';
 import { loadProfile } from '../../lib/config.js';
 import { JiraClient } from '../../lib/jiraClient.js';
 import { markdownToWiki } from '../../lib/markdownToWiki.js';
+import { worklogUrl } from '../../lib/browseUrl.js';
 import { resolveOrg } from '../resolveOrg.js';
 import { readPipedStdin } from '../stdin.js';
+import { printJson, shouldOutputJson } from '../jsonOutput.js';
 import {
   validateAll,
   formatStartedForJira,
@@ -49,7 +51,7 @@ function readEntries(opts: WorklogOptions): unknown[] {
 }
 
 export async function runWorklog(opts: WorklogOptions): Promise<void> {
-  const json = opts.json ?? false;
+  const json = shouldOutputJson(opts);
   const parsed = readEntries(opts);
 
   if (!json) {
@@ -69,13 +71,7 @@ export async function runWorklog(opts: WorklogOptions): Promise<void> {
 
   if (errors.length > 0) {
     if (json) {
-      console.log(
-        JSON.stringify(
-          { ok: false, errors: errors.sort((a, b) => a.index - b.index) },
-          null,
-          2
-        )
-      );
+      printJson({ ok: false, errors: errors.sort((a, b) => a.index - b.index) });
     } else {
       console.error(`Validation failed for ${errors.length} entr${errors.length === 1 ? 'y' : 'ies'}:`);
       for (const e of errors.sort((a, b) => a.index - b.index)) {
@@ -91,14 +87,18 @@ export async function runWorklog(opts: WorklogOptions): Promise<void> {
     console.log(`Posting ${resolved.length} worklog(s)...`);
   }
 
-  const clientCache = new Map<string, JiraClient>();
-  const getClient = async (org: string, projectKey: string): Promise<JiraClient> => {
-    const cached = clientCache.get(org);
+  type OrgSession = { client: JiraClient; baseUrl: string };
+  const sessionCache = new Map<string, OrgSession>();
+  const getSession = async (org: string, projectKey: string): Promise<OrgSession> => {
+    const cached = sessionCache.get(org);
     if (cached) return cached;
     const profile = await loadProfile({ org, project: projectKey });
-    const client = new JiraClient(profile.config, profile.apiToken);
-    clientCache.set(org, client);
-    return client;
+    const session = {
+      client: new JiraClient(profile.config, profile.apiToken),
+      baseUrl: profile.config.baseUrl,
+    };
+    sessionCache.set(org, session);
+    return session;
   };
 
   type JsonEntry = {
@@ -110,6 +110,7 @@ export async function runWorklog(opts: WorklogOptions): Promise<void> {
     comment?: string;
     ok?: boolean;
     id?: string;
+    url?: string;
     error?: string;
   };
   const jsonEntries: JsonEntry[] = [];
@@ -145,16 +146,20 @@ export async function runWorklog(opts: WorklogOptions): Promise<void> {
     }
 
     try {
-      const client = await getClient(entry.resolvedOrg, entry.projectKey);
+      const { client, baseUrl } = await getSession(entry.resolvedOrg, entry.projectKey);
       const res = await client.addWorklog(entry.issueKey, {
         started,
         timeSpentSeconds: entry.durationSeconds,
         comment: commentBody,
         visibility: entry.visibility,
       });
+      const url = worklogUrl(baseUrl, entry.issueKey, res.id);
       okCount++;
-      jsonEntries.push({ ...base, ok: true, id: res.id });
-      if (!json) console.log(`  ✓ [${entry.index}] ${entry.issueKey}  ${human}  (id=${res.id})`);
+      jsonEntries.push({ ...base, ok: true, id: res.id, url });
+      if (!json) {
+        console.log(`  ✓ [${entry.index}] ${entry.issueKey}  ${human}  (id=${res.id})`);
+        console.log(`    ${url}`);
+      }
     } catch (err) {
       const message = (err as Error).message;
       failCount++;
@@ -165,7 +170,7 @@ export async function runWorklog(opts: WorklogOptions): Promise<void> {
 
   if (opts.dryRun) {
     if (json) {
-      console.log(JSON.stringify({ ok: true, dryRun: true, worklogs: jsonEntries }, null, 2));
+      printJson({ ok: true, dryRun: true, worklogs: jsonEntries });
     } else {
       console.log('');
       console.log('(dry-run — no worklogs posted)');
@@ -174,13 +179,12 @@ export async function runWorklog(opts: WorklogOptions): Promise<void> {
   }
 
   if (json) {
-    console.log(
-      JSON.stringify(
-        { ok: failCount === 0, dryRun: false, worklogs: jsonEntries, summary: { posted: okCount, failed: failCount } },
-        null,
-        2
-      )
-    );
+    printJson({
+      ok: failCount === 0,
+      dryRun: false,
+      worklogs: jsonEntries,
+      summary: { posted: okCount, failed: failCount },
+    });
   } else {
     console.log('');
     console.log(`Summary: ${okCount} posted, ${failCount} failed.`);

@@ -661,6 +661,89 @@ describe('JiraClient.getComment', () => {
     expect(result.id).toBe('c-7');
     expect(result.author.accountId).toBe('acc-bob');
   });
+
+  it('expands renderedBody when asked', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        urls.push(url);
+        return { ok: true, status: 200, statusText: 'OK', json: async () => ({ id: 'c-7' }) } as unknown as Response;
+      })
+    );
+    const client = new JiraClient(FAKE_CONFIG, 'token');
+    await client.getComment('PROJ-1', 'c-7', { rendered: true });
+    expect(urls[0]).toContain('/rest/api/3/issue/PROJ-1/comment/c-7?expand=renderedBody');
+  });
+});
+
+describe('JiraClient.fetchAttachmentReferences', () => {
+  it('reads attachments and the rendered description in one request', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        urls.push(url);
+        const issue = {
+          fields: { attachment: [{ id: 10010, filename: 'red.png', size: 1 }] },
+          renderedFields: { description: '<img src="/rest/api/3/attachment/content/10010" />' },
+        };
+        return { ok: true, status: 200, statusText: 'OK', json: async () => issue } as unknown as Response;
+      })
+    );
+    const client = new JiraClient(FAKE_CONFIG, 'token');
+    const refs = await client.fetchAttachmentReferences('PROJ-1');
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toContain('/rest/api/3/issue/PROJ-1?fields=attachment%2Cdescription&expand=renderedFields');
+    expect(refs).toEqual({
+      attachments: [{ id: '10010', filename: 'red.png' }],
+      renderedDescription: '<img src="/rest/api/3/attachment/content/10010" />',
+    });
+  });
+
+  it('leaves renderedDescription undefined when Jira returns none', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: true, status: 200, statusText: 'OK', json: async () => ({ fields: {} }) }) as unknown as Response)
+    );
+    const client = new JiraClient(FAKE_CONFIG, 'token');
+    expect(await client.fetchAttachmentReferences('PROJ-1')).toEqual({ attachments: [], renderedDescription: undefined });
+  });
+});
+
+describe('JiraClient attachment reuse helpers', () => {
+  it('fetchIssueAttachments lists id, filename, size and content url', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        urls.push(url);
+        const issue = { fields: { attachment: [{ id: 7, filename: 'red.png', size: 3, content: 'https://example.atlassian.net/c/7' }] } };
+        return { ok: true, status: 200, statusText: 'OK', json: async () => issue } as unknown as Response;
+      })
+    );
+    const client = new JiraClient(FAKE_CONFIG, 'token');
+    expect(await client.fetchIssueAttachments('PROJ-1')).toEqual([
+      { id: '7', filename: 'red.png', size: 3, content: 'https://example.atlassian.net/c/7' },
+    ]);
+    expect(urls[0]).toContain('/rest/api/3/issue/PROJ-1?fields=attachment');
+  });
+
+  it('hashAttachment streams the download into a sha256 digest', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('hello'))
+    );
+    const client = new JiraClient(FAKE_CONFIG, 'token');
+    expect(await client.hashAttachment('https://example.atlassian.net/c/7')).toBe(
+      '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
+    );
+  });
+
+  it('hashAttachment refuses a foreign origin', async () => {
+    const client = new JiraClient(FAKE_CONFIG, 'token');
+    await expect(client.hashAttachment('https://evil.example/c/7')).rejects.toThrow(/Refused to download/);
+  });
 });
 
 function installErrorResponse(status: number, statusText: string, text: string): void {

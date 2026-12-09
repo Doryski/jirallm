@@ -2,37 +2,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../lib/config.js', () => ({
   loadProfile: vi.fn(async () => ({
-    config: { baseUrl: 'https://x', userEmail: 'u@x', projectKey: 'PROJ' },
+    config: { baseUrl: 'https://x.atlassian.net/', userEmail: 'u@x', projectKey: 'PROJ' },
     apiToken: 'tok',
   })),
   findOrgsByProjectKey: vi.fn(() => ['solo']),
+  listOrgs: vi.fn(() => ['solo']),
   readConfig: vi.fn(() => ({ orgs: { solo: { base_url: 'https://x' } } })),
 }));
 
 const transitions = [
   { id: '11', name: 'Start Review', to: { name: 'In Review' } },
-  { id: '21', name: 'Finish', to: { name: 'Done' } },
+  { id: '21', name: 'Finish', to: { name: 'QA Testing' } },
 ];
 
-const postMock = vi.fn();
 const getIssueTransitionsMock = vi.fn(async () => transitions);
-
-const resolveTransition = (targetStatus: string) => {
-  const target = targetStatus.toLowerCase();
-  const match =
-    transitions.find((t) => t.to.name.toLowerCase() === target) ??
-    transitions.find((t) => t.name.toLowerCase() === target);
-  if (!match) throw new Error(`No transition to "${targetStatus}"`);
-  return { id: match.id, name: match.name, toName: match.to.name };
-};
-
-const transitionIssueMock = vi.fn(
-  async (_issueKey: string, targetStatus: string, opts: { dryRun?: boolean } = {}) => {
-    const match = resolveTransition(targetStatus);
-    if (!opts.dryRun) postMock(match.id);
-    return { id: match.id, name: match.name };
-  }
-);
+const transitionIssueMock = vi.fn(async () => ({ id: '21', name: 'Finish', toName: 'QA Testing' }));
 
 vi.mock('../../lib/jiraClient.js', () => ({
   JiraClient: class {
@@ -41,7 +25,7 @@ vi.mock('../../lib/jiraClient.js', () => ({
   },
 }));
 
-import { runTransition } from './transition.js';
+import { pickTargetStatus, runTransition } from './transition.js';
 
 let logs: string[];
 let writes: string[];
@@ -58,7 +42,6 @@ beforeEach(() => {
     writes.push(String(c));
     return true;
   });
-  postMock.mockReset();
   getIssueTransitionsMock.mockClear();
   transitionIssueMock.mockClear();
 });
@@ -68,37 +51,58 @@ afterEach(() => {
   Object.defineProperty(process.stdout, 'isTTY', { value: originalIsTTY, configurable: true });
 });
 
-describe('runTransition', () => {
-  it('does NOT POST on --dry-run but reports the resolved transition', async () => {
-    await runTransition('PROJ-1', { to: 'Done', dryRun: true });
-    expect(transitionIssueMock).toHaveBeenCalledWith('PROJ-1', 'Done', { dryRun: true });
-    expect(postMock).not.toHaveBeenCalled();
-    const out = logs.join('\n');
-    expect(out).toContain('[dry-run]');
-    expect(out).toContain('Finish');
+describe('pickTargetStatus', () => {
+  it('returns whichever of positional or --to is given', () => {
+    expect(pickTargetStatus('Done', undefined)).toBe('Done');
+    expect(pickTargetStatus(undefined, 'Done')).toBe('Done');
+    expect(pickTargetStatus(undefined, undefined)).toBeUndefined();
   });
 
-  it('emits dryRun JSON without POSTing', async () => {
-    await runTransition('PROJ-1', { to: 'Done', dryRun: true, json: true });
-    expect(postMock).not.toHaveBeenCalled();
+  it('accepts both when they normalise to the same status', () => {
+    expect(pickTargetStatus('qa  testing', 'QA Testing')).toBe('QA Testing');
+  });
+
+  it('throws when positional and --to differ', () => {
+    expect(() => pickTargetStatus('Done', 'In Review')).toThrow(/Conflicting target statuses/);
+  });
+});
+
+describe('runTransition', () => {
+  it('passes the dry-run flag through and reports the matched status', async () => {
+    await runTransition('PROJ-1', { to: 'testing', dryRun: true });
+    expect(transitionIssueMock).toHaveBeenCalledWith('PROJ-1', 'testing', { dryRun: true });
+    const out = logs.join('\n');
+    expect(out).toContain('[dry-run]');
+    expect(out).toContain('"Finish" → "QA Testing"');
+    expect(out).toContain('https://x.atlassian.net/browse/PROJ-1');
+  });
+
+  it('emits dryRun JSON with the matched status, the requested input and the url', async () => {
+    await runTransition('PROJ-1', { to: 'testing', dryRun: true, json: true });
     expect(JSON.parse(writes.join(''))).toEqual({
       issueKey: 'PROJ-1',
       transition: { id: '21', name: 'Finish' },
-      to: 'Done',
+      to: 'QA Testing',
+      requested: 'testing',
+      url: 'https://x.atlassian.net/browse/PROJ-1',
       dryRun: true,
     });
   });
 
-  it('matches the target status case-insensitively', async () => {
-    await runTransition('PROJ-1', { to: 'in review' });
-    expect(postMock).toHaveBeenCalledWith('11');
-    expect(logs.join('\n')).toContain('Start Review');
+  it('emits live JSON without dryRun', async () => {
+    await runTransition('PROJ-1', { to: 'QA Testing', json: true });
+    const out = JSON.parse(writes.join(''));
+    expect(out).toMatchObject({ to: 'QA Testing', requested: 'QA Testing' });
+    expect(out).not.toHaveProperty('dryRun');
   });
 
-  it('performs the transition (POSTs) when not a dry run', async () => {
-    await runTransition('PROJ-1', { to: 'Done' });
-    expect(postMock).toHaveBeenCalledWith('21');
-    expect(logs.join('\n')).toContain('✓');
+  it('prints the matched status and url after a live transition', async () => {
+    await runTransition('PROJ-1', { to: 'testing' });
+    expect(transitionIssueMock).toHaveBeenCalledWith('PROJ-1', 'testing', { dryRun: undefined });
+    expect(logs).toEqual([
+      '✓ transitioned PROJ-1 via "Finish" → "QA Testing"',
+      'https://x.atlassian.net/browse/PROJ-1',
+    ]);
   });
 
   it('lists available transitions with both name and to.name', async () => {
@@ -106,7 +110,7 @@ describe('runTransition', () => {
     expect(transitionIssueMock).not.toHaveBeenCalled();
     const out = logs.join('\n');
     expect(out).toContain('"Start Review" → "In Review"');
-    expect(out).toContain('"Finish" → "Done"');
+    expect(out).toContain('"Finish" → "QA Testing"');
   });
 
   it('emits transitions JSON on --list --json', async () => {

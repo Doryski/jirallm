@@ -1,3 +1,5 @@
+import { convertADFToMarkdown } from './adfToMarkdown.js';
+import type { JiraADFDocument } from './adfToMarkdown.js';
 import type { CustomFieldDefs } from './exportFields.js';
 import type {
   IssueLinkSummary,
@@ -72,13 +74,25 @@ export function extractActiveSprintName(raw: unknown): string | undefined {
   return (active ?? items[items.length - 1])?.name;
 }
 
+const isAdfDocument = (raw: unknown): raw is JiraADFDocument =>
+  typeof raw === 'object' &&
+  raw !== null &&
+  'type' in raw &&
+  raw.type === 'doc' &&
+  'content' in raw &&
+  Array.isArray(raw.content);
+
+function extractScalarValue(raw: unknown): unknown {
+  if (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') return raw;
+  if (isAdfDocument(raw)) return convertADFToMarkdown(raw).trim();
+  return undefined;
+}
+
 export function extractCustomFieldValue(raw: unknown, type: string): unknown {
   if (raw === null || raw === undefined) return undefined;
   switch (type) {
     case 'scalar':
-      return typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean'
-        ? raw
-        : undefined;
+      return extractScalarValue(raw);
     case 'number':
       return typeof raw === 'number' ? raw : undefined;
     case 'select':

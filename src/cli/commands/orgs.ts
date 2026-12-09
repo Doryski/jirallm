@@ -10,7 +10,7 @@ import { confirmOrAbort, typedNameConfirm } from '../confirm.js';
 import { resolveOrg } from '../resolveOrg.js';
 import { printJson, shouldOutputJson } from '../jsonOutput.js';
 
-type OrgsListOptions = { json?: boolean };
+type OrgsListOptions = { json?: boolean; pick?: string };
 type OrgsRemoveOptions = { yes?: boolean; dryRun?: boolean };
 type ProjectRemoveOptions = { yes?: boolean; dryRun?: boolean };
 
@@ -37,7 +37,7 @@ export async function runOrgsList(opts: OrgsListOptions = {}): Promise<void> {
   );
 
   if (shouldOutputJson(opts)) {
-    printJson({ configPath: path, orgs: summary });
+    printJson({ configPath: path, orgs: summary }, opts);
     return;
   }
 

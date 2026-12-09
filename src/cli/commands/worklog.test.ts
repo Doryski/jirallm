@@ -22,6 +22,7 @@ vi.mock('../../lib/config.js', () => ({
     if (projectKey === 'NONE') return [];
     return ['solo'];
   }),
+  listOrgs: vi.fn(() => ['orgA', 'orgB', 'solo']),
 }));
 
 const addWorklogMock = vi.fn();
@@ -35,11 +36,17 @@ import { runWorklog } from './worklog.js';
 
 let logs: string[];
 let errs: string[];
+let writes: string[];
 let originalExitCode: number | string | null | undefined;
 
 function captureConsole() {
   logs = [];
   errs = [];
+  writes = [];
+  vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+    writes.push(String(chunk));
+    return true;
+  });
   vi.spyOn(console, 'log').mockImplementation((...args) => {
     logs.push(args.map(String).join(' '));
   });
@@ -53,9 +60,14 @@ function setStdin(input: string) {
 }
 
 const originalStdinIsTTY = process.stdin.isTTY;
+const originalStdoutIsTTY = process.stdout.isTTY;
 
 function setStdinTTY(value: boolean | undefined) {
   Object.defineProperty(process.stdin, 'isTTY', { value, configurable: true });
+}
+
+function setStdoutTTY(value: boolean | undefined) {
+  Object.defineProperty(process.stdout, 'isTTY', { value, configurable: true });
 }
 
 beforeEach(() => {
@@ -64,12 +76,14 @@ beforeEach(() => {
   originalExitCode = process.exitCode;
   process.exitCode = 0;
   setStdinTTY(false);
+  setStdoutTTY(true);
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
   process.exitCode = originalExitCode;
   setStdinTTY(originalStdinIsTTY);
+  setStdoutTTY(originalStdoutIsTTY);
 });
 
 describe('runWorklog with a terminal stdin (issue #28: EAGAIN class)', () => {
@@ -262,6 +276,7 @@ describe('runWorklog positional quick-log', () => {
     expect(key).toBe('PROJ-9');
     expect(payload.timeSpentSeconds).toBe(3600);
     expect(logs.join('\n')).toMatch(/Summary: 1 posted, 0 failed/);
+    expect(logs).toContain('    https://x.atlassian.net/browse/PROJ-9?focusedWorklogId=900');
   });
 });
 
@@ -272,7 +287,7 @@ describe('runWorklog --json', () => {
     );
     await runWorklog({ org: 'solo', dryRun: true, json: true });
     expect(addWorklogMock).not.toHaveBeenCalled();
-    const out = JSON.parse(logs.join('\n'));
+    const out = JSON.parse(writes.join(''));
     expect(out.dryRun).toBe(true);
     expect(out.ok).toBe(true);
     expect(out.worklogs).toHaveLength(1);
@@ -291,19 +306,42 @@ describe('runWorklog --json', () => {
       JSON.stringify([{ issueKey: 'PROJ-1', startTime: '2026-05-23T09:00:00Z', duration: '1h' }])
     );
     await runWorklog({ org: 'solo', json: true });
-    const out = JSON.parse(logs.join('\n'));
+    const out = JSON.parse(writes.join(''));
     expect(out.dryRun).toBe(false);
     expect(out.ok).toBe(true);
     expect(out.summary).toEqual({ posted: 1, failed: 0 });
-    expect(out.worklogs[0]).toMatchObject({ ok: true, id: '100', issueKey: 'PROJ-1' });
+    expect(out.worklogs[0]).toMatchObject({
+      ok: true,
+      id: '100',
+      issueKey: 'PROJ-1',
+      url: 'https://x.atlassian.net/browse/PROJ-1?focusedWorklogId=100',
+    });
+  });
+
+  it('omits url from dry-run entries', async () => {
+    setStdin(
+      JSON.stringify([{ issueKey: 'PROJ-1', startTime: '2026-05-23T09:00:00Z', duration: '1h' }])
+    );
+    await runWorklog({ org: 'solo', dryRun: true, json: true });
+    expect(JSON.parse(writes.join('')).worklogs[0]).not.toHaveProperty('url');
   });
 
   it('emits validation errors as JSON and aborts', async () => {
     setStdin(JSON.stringify([{ issueKey: 'bad-key!', duration: '30m' }]));
     await expect(runWorklog({ org: 'solo', json: true })).rejects.toThrow(/Aborting/);
-    const out = JSON.parse(logs.join('\n'));
+    const out = JSON.parse(writes.join(''));
     expect(out.ok).toBe(false);
     expect(out.errors[0].index).toBe(0);
+  });
+
+  it('emits JSON without the flag when stdout is not a TTY', async () => {
+    setStdoutTTY(false);
+    setStdin(
+      JSON.stringify([{ issueKey: 'PROJ-1', startTime: '2026-05-23T09:00:00Z', duration: '1h' }])
+    );
+    await runWorklog({ org: 'solo', dryRun: true });
+    expect(logs).toEqual([]);
+    expect(JSON.parse(writes.join(''))).toMatchObject({ ok: true, dryRun: true });
   });
 });
 

@@ -12,6 +12,7 @@ const { mockLoadProfile, mockFindOrgsByProjectKey } = vi.hoisted(() => ({
 vi.mock('../../lib/config.js', () => ({
   loadProfile: mockLoadProfile,
   findOrgsByProjectKey: mockFindOrgsByProjectKey,
+  listOrgs: vi.fn(() => ['acme', 'other']),
   readConfig: vi.fn(() => ({ orgs: {} })),
 }));
 
@@ -88,12 +89,20 @@ describe('runComponents', () => {
     expect(out).toContain('API');
   });
 
-  it('emits raw array as JSON', async () => {
-    const components = [{ id: '1', name: 'Web' }];
-    listComponentsMock.mockResolvedValue(components);
+  const rawComponents = [{ id: '1', name: 'Web', description: 'Frontend', self: 'https://x/c/1' }];
+
+  it('emits slim components as JSON by default', async () => {
+    listComponentsMock.mockResolvedValue(rawComponents);
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     await runComponents({ org: 'acme', json: true });
-    expect(JSON.parse(writes.join(''))).toEqual(components);
+    expect(JSON.parse(writes.join(''))).toEqual([{ id: '1', name: 'Web' }]);
+  });
+
+  it('emits the raw Jira objects with --raw', async () => {
+    listComponentsMock.mockResolvedValue(rawComponents);
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runComponents({ org: 'acme', json: true, raw: true });
+    expect(JSON.parse(writes.join(''))).toEqual(rawComponents);
   });
 
   it('emits a JSON error object and sets exit code when --json and the org cannot be resolved', async () => {

@@ -7,6 +7,7 @@ const loadOrgProfileMock = vi.fn(async (..._args: unknown[]) => ({
 }));
 vi.mock('../../lib/config.js', () => ({
   loadOrgProfile: (...args: unknown[]) => loadOrgProfileMock(...args),
+  listOrgs: vi.fn(() => ['solo']),
 }));
 
 const listSprintsMock = vi.fn();
@@ -57,6 +58,13 @@ describe('runSprints', () => {
       limit: undefined,
       startAt: undefined,
     });
+  });
+
+  it('falls back to the only configured org when -o is omitted', async () => {
+    listSprintsMock.mockResolvedValue({ values: [], startAt: 0, maxResults: 50, isLast: true });
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runSprints({ boardId: '7' });
+    expect(loadOrgProfileMock).toHaveBeenCalledWith({ org: 'solo' });
   });
 
   it('throws on non-numeric boardId', async () => {

@@ -9,6 +9,7 @@ import {
 } from '../../lib/config.js';
 import { JiraClient } from '../../lib/jiraClient.js';
 import { getToken } from '../../lib/credentials.js';
+import { printJson, shouldOutputJson } from '../jsonOutput.js';
 
 type Severity = 'pass' | 'fail' | 'warn';
 
@@ -221,8 +222,9 @@ export async function runDoctor(
   results.push(checkConfig());
   results.push(...(await checkJira(opts.org, opts.project)));
 
-  if (opts.json) {
-    process.stdout.write(`${JSON.stringify(results)}\n`);
+  const json = shouldOutputJson(opts);
+  if (json) {
+    printJson(results);
   } else {
     intro('jirallm doctor');
     note(`OS: ${detectOS()}`, 'Environment');
@@ -233,10 +235,10 @@ export async function runDoctor(
   const warned = results.some((r) => r.severity === 'warn');
   const blocking = failed || (opts.strict === true && warned);
   if (blocking) {
-    if (!opts.json) {
+    if (!json) {
       outro(failed ? 'Doctor found blocking issues.' : 'Doctor found warnings (strict mode).');
     }
     process.exit(1);
   }
-  if (!opts.json) outro('Doctor finished.');
+  if (!json) outro('Doctor finished.');
 }

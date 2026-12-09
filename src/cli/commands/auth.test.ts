@@ -37,10 +37,18 @@ import { runAuthSet, runAuthRm, runAuthList, runAuthStatus } from './auth.js';
 
 let logs: string[];
 let errors: string[];
+let writes: string[];
+const originalIsTTY = process.stdout.isTTY;
 
 beforeEach(() => {
   logs = [];
   errors = [];
+  writes = [];
+  Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+  vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+    writes.push(String(chunk));
+    return true;
+  });
   vi.spyOn(console, 'log').mockImplementation((...a) => {
     logs.push(a.map(String).join(' '));
   });
@@ -63,6 +71,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  Object.defineProperty(process.stdout, 'isTTY', { value: originalIsTTY, configurable: true });
 });
 
 describe('ensureOrg guard', () => {
@@ -205,6 +214,32 @@ describe('runAuthList', () => {
     await runAuthList();
 
     expect(logs.join('\n')).toContain('acme    token: missing');
+  });
+
+  it('prints the orgs and token state as JSON with --json', async () => {
+    readConfigMock.mockReturnValue({
+      orgs: { acme: { base_url: 'https://acme.atlassian.net' }, beta: {} },
+    });
+    hasStoredTokenMock.mockImplementation(async (name: string) => name === 'acme');
+
+    await runAuthList({ json: true });
+
+    expect(logs).toEqual([]);
+    expect(JSON.parse(writes.join(''))).toEqual({
+      orgs: [
+        { name: 'acme', baseUrl: 'https://acme.atlassian.net', tokenStored: true },
+        { name: 'beta', baseUrl: '', tokenStored: false },
+      ],
+    });
+  });
+
+  it('prints an empty orgs array as JSON when piped', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: false, configurable: true });
+    readConfigMock.mockReturnValue({ orgs: {} });
+
+    await runAuthList();
+
+    expect(JSON.parse(writes.join(''))).toEqual({ orgs: [] });
   });
 });
 

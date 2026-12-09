@@ -1,3 +1,4 @@
+import { existsSync, statSync } from 'node:fs';
 import { isVideoFile } from 'framewise';
 import { readImageSize, type ImageSize } from './imageSize.js';
 import { readVideoSize } from './videoSize.js';
@@ -44,6 +45,7 @@ export type MediaSpec = { path: string; caption?: string };
 export type EmbeddedMedia = {
   marker: string;
   filename: string;
+  attachmentName?: string;
   source: string;
   kind: MediaKind;
   caption?: string;
@@ -88,16 +90,46 @@ export function parseImageWidth(value?: string): number {
   return width;
 }
 
-export function parseMediaSpec(spec: string): MediaSpec {
-  const match = /^(.*?):"([\s\S]*)"$/.exec(spec);
-  if (!match) return { path: spec };
-  const [, path, caption] = match;
-  if (!path) return { path: spec };
+export type FileCheck = (path: string) => boolean;
+
+export function isExistingFile(path: string): boolean {
+  if (!existsSync(path)) return false;
+  return statSync(path).isFile();
+}
+
+function withCaption(path: string, caption: string): MediaSpec {
   return caption ? { path, caption } : { path };
 }
 
+function parseQuotedMediaSpec(spec: string): MediaSpec | null {
+  const match = /^(.*?):"([\s\S]*)"$/.exec(spec);
+  if (!match) return null;
+  const [, path, caption] = match;
+  if (!path) return null;
+  return withCaption(path, caption);
+}
+
+function parseUnquotedMediaSpec(spec: string, isFile: FileCheck): MediaSpec | null {
+  const colon = spec.indexOf(':');
+  if (colon <= 0) return null;
+  if (isFile(spec)) return null;
+  const path = spec.slice(0, colon);
+  if (!isFile(path)) return null;
+  return withCaption(path, spec.slice(colon + 1));
+}
+
+export function parseMediaSpec(spec: string, isFile: FileCheck = isExistingFile): MediaSpec {
+  return parseQuotedMediaSpec(spec) ?? parseUnquotedMediaSpec(spec, isFile) ?? { path: spec };
+}
+
+export const MEDIA_MARKER_PATTERN = /^⟦jirallm-media-\d+⟧$/;
+
 export function mediaMarker(index: number): string {
   return `⟦jirallm-media-${index}⟧`;
+}
+
+export function isMediaMarkerLine(line: string): boolean {
+  return MEDIA_MARKER_PATTERN.test(line.trim());
 }
 
 function basename(filePath: string): string {
@@ -121,7 +153,7 @@ export async function describeMedia(
 }
 
 export function buildMediaEmbedBlock(media: EmbeddedMedia[]): string {
-  return media.map((item) => `${item.marker}\n\n[^${item.filename}]`).join('\n\n');
+  return media.map((item) => `${item.marker}\n\n[^${item.attachmentName ?? item.filename}]`).join('\n\n');
 }
 
 /**
@@ -176,6 +208,7 @@ function buildMediaNode(media: AdfNode, item: EmbeddedMedia): AdfNode {
     type: media.attrs?.type ?? 'file',
     id: media.attrs?.id,
     collection: media.attrs?.collection ?? '',
+    alt: item.filename,
   };
   const width = item.size?.width ?? media.attrs?.width;
   const height = item.size?.height ?? media.attrs?.height;
@@ -282,17 +315,70 @@ export function isAdfDocument(value: unknown): value is AdfDocument {
   );
 }
 
+export type MediaBlock = { nodes: AdfNode[]; filenames: string[]; caption?: string };
+
+export type RespecifiedMedia = { filenames: string[]; captions: string[] };
+
+function isMediaContainer(node: AdfNode): boolean {
+  return node.type === 'mediaSingle' || node.type === 'mediaGroup';
+}
+
+function isEmphasizedText(node: AdfNode): boolean {
+  return node.type === 'text' && (node.marks ?? []).some((mark) => mark.type === 'em');
+}
+
+function isCaptionParagraph(node: AdfNode | undefined): node is AdfNode {
+  if (node?.type !== 'paragraph') return false;
+  const children = node.content ?? [];
+  return children.length > 0 && children.every(isEmphasizedText);
+}
+
+function mediaAltNames(node: AdfNode): string[] {
+  return mediaChildren(node).flatMap((child) => {
+    const alt = child.attrs?.alt;
+    return typeof alt === 'string' && alt ? [alt] : [];
+  });
+}
+
+function toMediaBlock(node: AdfNode, next: AdfNode | undefined): MediaBlock {
+  const filenames = mediaAltNames(node);
+  if (!isCaptionParagraph(next)) return { nodes: [node], filenames };
+  return { nodes: [node, next], filenames, caption: paragraphText(next) };
+}
+
+export function collectMediaBlocks(doc: AdfDocument): MediaBlock[] {
+  const nodes = doc.content ?? [];
+  return nodes.flatMap((node, i) => (isMediaContainer(node) ? [toMediaBlock(node, nodes[i + 1])] : []));
+}
+
+function isRespecified(block: MediaBlock, filenames: Set<string>, captions: Set<string>): boolean {
+  if (block.filenames.some((name) => filenames.has(name))) return true;
+  return block.caption !== undefined && captions.has(block.caption);
+}
+
+export function selectPreservedBlocks(blocks: MediaBlock[], respecified: RespecifiedMedia): MediaBlock[] {
+  const filenames = new Set(respecified.filenames.map(basename));
+  const captions = new Set(respecified.captions);
+  return blocks.filter((block) => !isRespecified(block, filenames, captions));
+}
+
+export function preservedNodes(blocks: MediaBlock[]): AdfNode[] {
+  return blocks.flatMap((block) => block.nodes);
+}
+
 export async function applyMediaSingle(
   io: { get: () => Promise<unknown>; put: (doc: AdfDocument) => Promise<void> },
   media: EmbeddedMedia[],
-  options: MediaLayoutOptions
+  options: MediaLayoutOptions,
+  preserved: AdfNode[] = []
 ): Promise<string[]> {
-  if (media.length === 0) return [];
+  if (media.length === 0 && preserved.length === 0) return [];
   const body = await io.get();
   if (!isAdfDocument(body)) {
     return ['Jira did not return an ADF document — media left as attachment cards.'];
   }
   const { doc, warnings, replaced } = rewriteAdfMedia(body, media, options);
-  if (replaced > 0) await io.put(doc);
+  if (replaced === 0 && preserved.length === 0) return warnings;
+  await io.put({ ...doc, content: [...doc.content, ...preserved] });
   return warnings;
 }

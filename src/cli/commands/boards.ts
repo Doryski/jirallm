@@ -11,10 +11,11 @@ export type BoardsOptions = {
   limit?: string;
   startAt?: string;
   json?: boolean;
+  pick?: string;
 };
 
 async function fetchBoards(opts: BoardsOptions) {
-  const org = resolveOrg(undefined, opts.org, opts.project ?? '');
+  const org = resolveOrg(undefined, opts.org, opts.project);
   const profile = await loadProfile({ org, project: opts.project });
   const client = new JiraClient(profile.config, profile.apiToken);
 
@@ -41,7 +42,7 @@ export async function runBoards(opts: BoardsOptions): Promise<void> {
   }
 
   if (shouldOutputJson(opts)) {
-    printJson(page);
+    printJson(page, opts);
     return;
   }
 

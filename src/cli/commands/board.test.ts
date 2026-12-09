@@ -6,6 +6,8 @@ vi.mock('../../lib/config.js', () => ({
     project: { key: 'PROJ' },
     apiToken: 'tok',
   })),
+  findOrgsByProjectKey: vi.fn(() => []),
+  listOrgs: vi.fn(() => ['solo']),
 }));
 
 const getBoardColumnNamesMock = vi.fn();
@@ -116,5 +118,12 @@ describe('runBoardIssues', () => {
     getBoardColumnNamesMock.mockResolvedValue([]);
     await runBoardIssues({ org: 'acme', board: 'B' });
     expect(loadProfile).toHaveBeenCalledWith({ org: 'acme', project: undefined });
+  });
+
+  it('falls back to the only configured org when -o is omitted', async () => {
+    const { loadProfile } = await import('../../lib/config.js');
+    getBoardColumnNamesMock.mockResolvedValue([]);
+    await runBoardIssues({ board: 'B' });
+    expect(loadProfile).toHaveBeenCalledWith({ org: 'solo', project: undefined });
   });
 });

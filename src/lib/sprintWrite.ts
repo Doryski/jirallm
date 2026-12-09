@@ -1,9 +1,11 @@
 import type { CustomFieldDefs } from './exportFields.js';
+import { readFieldCatalog } from './fieldCatalog.js';
 import type { JiraBoard, JiraPage, JiraSprint } from './jiraClient.js';
 
 /** The subset of JiraClient that sprint resolution needs — keeps this unit testable. */
 export type SprintResolveClient = {
   detectSprintFieldId(): Promise<string | undefined>;
+  listFields(): Promise<unknown>;
   listBoards(opts: { projectKey?: string; type?: 'scrum' }): Promise<JiraPage<JiraBoard>>;
   findBoardByName(name: string): Promise<JiraBoard>;
   listSprints(
@@ -58,57 +60,86 @@ async function resolveActiveSprintId(
 }
 
 export type SprintFieldWrite = { fieldId: string; sprintId: number | null };
+export type SprintResolveOptions = {
+  projectKey: string;
+  board?: string;
+  customFieldDefs?: CustomFieldDefs;
+};
+export type ResolvedSprintFields = {
+  customFields: Record<string, unknown> | undefined;
+  warnings: string[];
+};
 
-/**
- * Resolve a `--sprint <id|active|none>` value into the Sprint field id and the value to write.
- * - numeric id → that sprint id
- * - `active` → the (single, or --board-selected) scrum board's active sprint id
- * - `none` / `null` → `null` (clears the sprint)
- * The Sprint field id comes from a configured `sprint` custom-field def, else greenhopper detection.
- */
-export async function resolveSprintFieldWrite(
+const SPRINT_FIELD_CONFIG_HINT =
+  'under [orgs.<org>.export.custom_fields] ' +
+  'as `sprint = { id = "customfield_NNNNN", type = "sprint" }`, or set it via ' +
+  '--field customfield_NNNNN:number=<id>.';
+
+export const SPRINT_NONE_IGNORED_WARNING = '--sprint none ignored: this Jira site has no Sprint field';
+
+export const formatUnreadableCatalogError = (problem: string) =>
+  `Could not read the Jira field catalog (${problem}), so the Sprint field cannot be detected. ` +
+  `Configure it ${SPRINT_FIELD_CONFIG_HINT}`;
+
+export const NO_SPRINT_FIELD_ERROR =
+  'This Jira site has no Sprint field (sprints are not enabled — they need Jira Software ' +
+  `with a scrum board). Drop --sprint, or configure the field ${SPRINT_FIELD_CONFIG_HINT}`;
+
+async function findSprintFieldId(
+  client: SprintResolveClient,
+  opts: SprintResolveOptions
+): Promise<string | undefined> {
+  const configured = opts.customFieldDefs?.sprint?.id;
+  if (configured && CUSTOM_FIELD_ID_RE.test(configured)) return configured;
+  return client.detectSprintFieldId();
+}
+
+async function readCatalogProblem(client: SprintResolveClient): Promise<string | undefined> {
+  const { problem } = await readFieldCatalog(client);
+  return problem;
+}
+
+const missingSprintFieldError = (problem: string | undefined) =>
+  new Error(problem ? formatUnreadableCatalogError(problem) : NO_SPRINT_FIELD_ERROR);
+
+async function resolveSprintId(
   client: SprintResolveClient,
   value: string,
-  opts: { projectKey: string; board?: string; customFieldDefs?: CustomFieldDefs }
-): Promise<SprintFieldWrite> {
-  const configured = opts.customFieldDefs?.sprint?.id;
-  const fieldId =
-    configured && CUSTOM_FIELD_ID_RE.test(configured)
-      ? configured
-      : await client.detectSprintFieldId();
-  if (!fieldId) {
-    throw new Error(
-      'Could not detect the Sprint field. Configure it under [orgs.<org>.export.custom_fields] ' +
-        'as `sprint = { id = "customfield_NNNNN", type = "sprint" }`, or set it via ' +
-        '--field customfield_NNNNN:number=<id>.'
-    );
-  }
-
-  if (isClearToken(value)) {
-    return { fieldId, sprintId: null };
-  }
-  if (value === 'active') {
-    const sprintId = await resolveActiveSprintId(client, opts.projectKey, opts.board);
-    return { fieldId, sprintId };
-  }
+  opts: SprintResolveOptions
+): Promise<number | null> {
+  if (isClearToken(value)) return null;
+  if (value === 'active') return resolveActiveSprintId(client, opts.projectKey, opts.board);
   const n = Number(value);
   if (!Number.isInteger(n) || n <= 0) {
     throw new Error(`Invalid --sprint "${value}". Expected a sprint id, "active", or "none".`);
   }
-  return { fieldId, sprintId: n };
+  return n;
 }
 
-/**
- * Merge a resolved `--sprint` write into an existing `--field` custom-field map.
- * No-op when `sprint` is undefined; `--sprint` wins over any `--field` targeting the same id.
- */
+export async function resolveSprintFieldWrite(
+  client: SprintResolveClient,
+  value: string,
+  opts: SprintResolveOptions
+): Promise<SprintFieldWrite> {
+  const fieldId = await findSprintFieldId(client, opts);
+  if (!fieldId) throw missingSprintFieldError(await readCatalogProblem(client));
+  return { fieldId, sprintId: await resolveSprintId(client, value, opts) };
+}
+
 export async function withResolvedSprint(
   client: SprintResolveClient,
   customFields: Record<string, unknown> | undefined,
   sprint: string | undefined,
-  opts: { projectKey: string; board?: string; customFieldDefs?: CustomFieldDefs }
-): Promise<Record<string, unknown> | undefined> {
-  if (sprint === undefined) return customFields;
-  const { fieldId, sprintId } = await resolveSprintFieldWrite(client, sprint, opts);
-  return { ...(customFields ?? {}), [fieldId]: sprintId };
+  opts: SprintResolveOptions
+): Promise<ResolvedSprintFields> {
+  if (sprint === undefined) return { customFields, warnings: [] };
+  const fieldId = await findSprintFieldId(client, opts);
+  if (fieldId) {
+    const sprintId = await resolveSprintId(client, sprint, opts);
+    return { customFields: { ...(customFields ?? {}), [fieldId]: sprintId }, warnings: [] };
+  }
+  const problem = await readCatalogProblem(client);
+  if (problem || !isClearToken(sprint)) throw missingSprintFieldError(problem);
+  return { customFields, warnings: [SPRINT_NONE_IGNORED_WARNING] };
 }
+

@@ -1,12 +1,22 @@
 import { loadProfile } from '../../lib/config.js';
 import { JiraClient } from '../../lib/jiraClient.js';
 import type { JiraTaskData } from '../../lib/jiraClient.js';
+import { issueUrl } from '../../lib/browseUrl.js';
 import {
   findUnknownFieldNames,
   formatUnknownFieldNamesError,
+  formatUnresolvedFieldNamesError,
   parseFieldsFlag,
   resolveFieldSet,
 } from '../../lib/exportFields.js';
+import type { CustomFieldDefs, FieldSelector } from '../../lib/exportFields.js';
+import {
+  catalogNames,
+  formatAmbiguousFieldNamesError,
+  readFieldCatalog,
+  resolveAdHocFieldDefs,
+} from '../../lib/fieldCatalog.js';
+import type { AdHocFieldResolution, FieldCatalogEntry } from '../../lib/fieldCatalog.js';
 import { parseIssueKeyArgs } from '../issueKey.js';
 import { resolveOrg } from '../resolveOrg.js';
 import { printJson, shouldOutputJson } from '../jsonOutput.js';
@@ -15,6 +25,7 @@ export type FetchOptions = {
   issueKey: string;
   org?: string;
   json?: boolean;
+  pick?: string;
   withComments?: boolean;
   withHistory?: boolean;
   withWorklog?: boolean;
@@ -77,6 +88,49 @@ function buildAttachmentsSection(data: JiraTaskData): string {
   return ['## Attachments', '', ...lines].join('\n');
 }
 
+function formatCatalogUnavailableError(
+  unknownFields: readonly string[],
+  customFieldDefs: CustomFieldDefs,
+  problem: string
+): string {
+  return (
+    `${formatUnknownFieldNamesError([...unknownFields], customFieldDefs)} ` +
+    `Could not look them up in this Jira instance's field catalog (${problem}).`
+  );
+}
+
+function formatAdHocResolutionErrors(
+  { ambiguous, unresolved }: AdHocFieldResolution,
+  entries: readonly FieldCatalogEntry[],
+  customFieldDefs: CustomFieldDefs
+): string[] {
+  return [
+    ambiguous.length > 0 ? formatAmbiguousFieldNamesError(ambiguous) : '',
+    unresolved.length > 0
+      ? formatUnresolvedFieldNamesError(unresolved, catalogNames(entries), customFieldDefs)
+      : '',
+  ].filter(Boolean);
+}
+
+async function withAdHocFieldDefs(
+  client: JiraClient,
+  selector: FieldSelector | undefined,
+  customFieldDefs: CustomFieldDefs
+): Promise<CustomFieldDefs> {
+  const unknownFields = findUnknownFieldNames(selector, customFieldDefs);
+  if (unknownFields.length === 0) return customFieldDefs;
+
+  const { entries, problem } = await readFieldCatalog(client);
+  if (problem) {
+    throw new Error(formatCatalogUnavailableError(unknownFields, customFieldDefs, problem));
+  }
+
+  const resolution = resolveAdHocFieldDefs(unknownFields, entries);
+  const errors = formatAdHocResolutionErrors(resolution, entries, customFieldDefs);
+  if (errors.length > 0) throw new Error(errors.join('\n'));
+  return { ...customFieldDefs, ...resolution.defs };
+}
+
 export async function runFetch(opts: FetchOptions): Promise<void> {
   const parsed = parseIssueKeyArgs([opts.issueKey]);
   const key = parsed.keys[0];
@@ -94,7 +148,7 @@ export async function runFetch(opts: FetchOptions): Promise<void> {
         if (trimmed) expand.add(trimmed);
       }
     }
-    printJson(await client.fetchIssueRaw(key, [...expand]));
+    printJson(await client.fetchIssueRaw(key, [...expand]), opts);
     return;
   }
 
@@ -105,12 +159,12 @@ export async function runFetch(opts: FetchOptions): Promise<void> {
   const withLinks = opts.full ? true : opts.withLinks ?? false;
   const withAttachments = opts.full ? true : opts.withAttachments ?? false;
 
-  const customFieldDefs = profile.org.export?.customFieldDefs ?? {};
   const fieldSelector = opts.fields ? parseFieldsFlag(opts.fields) : undefined;
-  const unknownFields = findUnknownFieldNames(fieldSelector, customFieldDefs);
-  if (unknownFields.length > 0) {
-    throw new Error(formatUnknownFieldNamesError(unknownFields, customFieldDefs));
-  }
+  const customFieldDefs = await withAdHocFieldDefs(
+    client,
+    fieldSelector,
+    profile.org.export?.customFieldDefs ?? {}
+  );
   const resolved = resolveFieldSet(fieldSelector, customFieldDefs);
 
   const data = await client.fetchIssueDetails(key, {
@@ -125,12 +179,14 @@ export async function runFetch(opts: FetchOptions): Promise<void> {
 
   if (withSubtasks) data.subtasks = await client.fetchIssueSubtasks(key);
 
+  const url = issueUrl(profile.config.baseUrl, data.key);
   if (shouldOutputJson(opts)) {
-    printJson(data);
+    printJson({ ...data, url }, opts);
     return;
   }
 
   console.log(`${data.key} — ${data.title}`);
+  console.log(`URL:      ${url}`);
   console.log(`Status:   ${data.status}`);
   if (data.assignee) console.log(`Assignee: ${data.assignee}`);
   if (data.issueType) console.log(`Type:     ${data.issueType}`);

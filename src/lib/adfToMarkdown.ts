@@ -59,6 +59,17 @@ const clampHeadingLevel = (level: unknown) => {
   return Math.min(HEADING_LEVEL.max, Math.max(HEADING_LEVEL.min, Math.trunc(level)));
 };
 
+const NESTED_LIST_TYPES = ['bulletList', 'orderedList', 'taskList'] as const;
+
+const isNestedList = (node: JiraADFContent) =>
+  NESTED_LIST_TYPES.some((type) => type === node.type);
+
+const indentLines = (text: string, indent: string) =>
+  text
+    .split('\n')
+    .map((line) => (line ? indent + line : line))
+    .join('\n');
+
 const safeMediaId = (id: unknown) =>
   typeof id === 'string' ? id.replace(UNSAFE_MEDIA_ID_CHARS, '') : '';
 
@@ -204,7 +215,12 @@ export function convertADFToMarkdown(
 
     if (node.type === 'listItem' && children) {
       const prefix = listIndex !== undefined && listIndex > 0 ? `${listIndex}. ` : '- ';
-      const childContent = children.map((child) => extractText(child)).join('\n');
+      const indent = ' '.repeat(prefix.length);
+      const childContent = children
+        .map((child) =>
+          isNestedList(child) ? indentLines(extractText(child), indent) : extractText(child)
+        )
+        .join('\n');
       return prefix + childContent.replace(/\n$/, '');
     }
 

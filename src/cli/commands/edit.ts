@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { loadProfile } from '../../lib/config.js';
 import { JiraClient } from '../../lib/jiraClient.js';
+import { issueUrl } from '../../lib/browseUrl.js';
 import { parseFieldFlags } from '../../lib/customFieldWrite.js';
 import { withResolvedSprint } from '../../lib/sprintWrite.js';
 import { parseIssueKey, type ParsedIssueKey } from '../issueKey.js';
@@ -14,8 +15,21 @@ import {
   hasAttachments,
   prepareAttachments,
   previewMedia,
+  printReuse,
+  reportWarnings,
   resolveMediaLayout,
+  reuseJson,
+  type PreparedAttachments,
 } from '../attachEmbeds.js';
+import {
+  cleanupJson,
+  deleteOrphanedAttachments,
+  previewReplacementCleanup,
+  printCleanupOutcome,
+  printReplacementPreview,
+  withUploadRollback,
+} from '../attachmentCleanup.js';
+import { extractAttachmentIds } from '../../lib/attachmentRefs.js';
 
 export type EditOptions = {
   issueKey: string;
@@ -41,6 +55,7 @@ export type EditOptions = {
   attachMedia?: string[];
   imageLayout?: string;
   imageWidth?: string;
+  keepAttachments?: boolean;
   dryRun?: boolean;
   json?: boolean;
 };
@@ -87,12 +102,51 @@ async function resolveAssignee(client: JiraClient, opts: EditOptions, parsed: Pa
   return { accountId: resolved.accountId, displayName: resolved.displayName };
 }
 
-function printAttachOnly(opts: EditOptions, issueKey: string, attachments: string[]): void {
+type AttachSummary = Pick<PreparedAttachments, 'attachedNames' | 'reused' | 'renamed'>;
+
+function printAttachOnly(opts: EditOptions, issue: { key: string; url: string }, applied: AttachSummary): void {
   if (shouldOutputJson(opts)) {
-    printJson({ issueKey, updated: false, attachments });
+    printJson({
+      issueKey: issue.key,
+      url: issue.url,
+      updated: false,
+      attachments: applied.attachedNames,
+      ...reuseJson(applied),
+    });
     return;
   }
-  console.log(`✓ Attached ${attachments.length} file(s) to ${issueKey}`);
+  console.log(`✓ Attached ${applied.attachedNames.length} file(s) to ${issue.key}`);
+  printReuse(applied);
+  console.log(`  ${issue.url}`);
+}
+
+type EditFields = Parameters<JiraClient['editIssue']>[1];
+
+const IGNORED_CHANGE_KEYS = ['noWiki', 'customFields'] as const;
+
+const isChangeKey = (key: string) => !IGNORED_CHANGE_KEYS.some((ignored) => ignored === key);
+
+function hasFieldChanges(fields: EditFields): boolean {
+  const standard = Object.entries(fields).some(
+    ([key, value]) => isChangeKey(key) && value !== undefined
+  );
+  return standard || Object.keys(fields.customFields ?? {}).length > 0;
+}
+
+function printNothingToUpdate(opts: EditOptions, issue: { key: string; url: string }): void {
+  if (shouldOutputJson(opts)) {
+    printJson({ issueKey: issue.key, url: issue.url, updated: false });
+    return;
+  }
+  console.log(`Nothing to update on ${issue.key}`);
+}
+
+function printUnchanged(opts: EditOptions, issue: { key: string; url: string }, applied: AttachSummary): void {
+  if (applied.attachedNames.length > 0) {
+    printAttachOnly(opts, issue, applied);
+    return;
+  }
+  printNothingToUpdate(opts, issue);
 }
 
 export async function runEdit(opts: EditOptions): Promise<void> {
@@ -116,11 +170,13 @@ export async function runEdit(opts: EditOptions): Promise<void> {
   resolveMediaLayout(opts);
 
   const assignee = await resolveAssignee(client, opts, parsed);
-  const customFields = await withResolvedSprint(client, parsedFields, opts.sprint, {
-    projectKey: parsed.projectKey,
-    board: opts.board,
-    customFieldDefs,
-  });
+  const { customFields, warnings: sprintWarnings } = await withResolvedSprint(
+    client,
+    parsedFields,
+    opts.sprint,
+    { projectKey: parsed.projectKey, board: opts.board, customFieldDefs }
+  );
+  reportWarnings(sprintWarnings);
   await assertVersionsSettable(
     opts.dryRun ? {} : { fixVersions, versions },
     {
@@ -131,6 +187,9 @@ export async function runEdit(opts: EditOptions): Promise<void> {
         'A field missing from the edit screen can only be added by a Jira admin, or set from Jira itself (e.g. the release on the board).',
     }
   );
+
+  const cleansDescription = descriptionMarkdown !== undefined && !opts.keepAttachments;
+  const candidates = await descriptionCandidates(client, parsed.key, cleansDescription);
 
   const applied = await prepareAttachments(
     client,
@@ -169,6 +228,9 @@ export async function runEdit(opts: EditOptions): Promise<void> {
       assignee.displayName !== undefined
         ? { ...fields, assigneeDisplayName: assignee.displayName }
         : fields;
+    const cleanup = cleansDescription
+      ? await previewReplacementCleanup(client, parsed.key, candidates, { excludeDescription: true })
+      : undefined;
     if (shouldOutputJson(opts)) {
       printJson({
         dryRun: true,
@@ -176,32 +238,62 @@ export async function runEdit(opts: EditOptions): Promise<void> {
         fields: dryRunFields,
         attachments: applied.attachedNames,
         embeddedImages: previewMedia(applied.media, applied.layout),
+        ...cleanup,
       });
     } else {
       console.log(`Dry run — would edit ${parsed.key}:`);
       console.log(JSON.stringify(dryRunFields, null, 2));
       for (const name of applied.attachedNames) console.log(`  attach: ${name}`);
+      printReplacementPreview(cleanup);
     }
     return;
   }
 
+  const url = issueUrl(profile.config.baseUrl, parsed.key);
   if (!fieldInput) {
-    printAttachOnly(opts, parsed.key, applied.attachedNames);
+    printAttachOnly(opts, { key: parsed.key, url }, applied);
+    return;
+  }
+  if (!hasFieldChanges(fields)) {
+    printUnchanged(opts, { key: parsed.key, url }, applied);
     return;
   }
 
-  await client.editIssue(parsed.key, fields);
-  if (applied.media.length > 0 && descriptionMarkdown !== undefined) {
-    await embedDescriptionImages(client, parsed.key, applied.media, applied.layout);
-  }
+  await withUploadRollback(
+    client,
+    () => applied.uploads,
+    async () => {
+      await client.editIssue(parsed.key, fields);
+      if (applied.media.length > 0 && descriptionMarkdown !== undefined) {
+        await embedDescriptionImages(client, parsed.key, applied.media, applied.layout);
+      }
+    }
+  );
+  const cleanup = await deleteOrphanedAttachments(client, parsed.key, candidates);
 
   if (shouldOutputJson(opts)) {
     printJson({
       issueKey: parsed.key,
+      url,
       updated: true,
       ...(applied.attachedNames.length > 0 ? { attachments: applied.attachedNames } : {}),
+      ...reuseJson(applied),
+      ...cleanupJson(cleansDescription ? cleanup : undefined),
     });
     return;
   }
   console.log(`✓ Updated ${parsed.key}`);
+  printReuse(applied);
+  printCleanupOutcome(cleanup);
+  console.log(`  ${url}`);
+}
+
+async function descriptionCandidates(
+  client: JiraClient,
+  issueKey: string,
+  cleansDescription: boolean
+): Promise<Set<string>> {
+  if (!cleansDescription) return new Set();
+  const before = await client.fetchAttachmentReferences(issueKey);
+  return extractAttachmentIds(before.renderedDescription);
 }

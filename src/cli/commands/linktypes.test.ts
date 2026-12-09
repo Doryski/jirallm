@@ -7,6 +7,7 @@ const loadOrgProfileMock = vi.fn(async () => ({
 }));
 vi.mock('../../lib/config.js', () => ({
   loadOrgProfile: (...args: unknown[]) => loadOrgProfileMock(...(args as [])),
+  listOrgs: vi.fn(() => ['solo']),
 }));
 
 const listLinkTypesMock = vi.fn();
@@ -37,12 +38,24 @@ afterEach(() => {
 });
 
 describe('runLinkTypes', () => {
-  it('emits raw array as JSON', async () => {
-    const types = [{ id: '1', name: 'Blocks', inward: 'is blocked by', outward: 'blocks' }];
-    listLinkTypesMock.mockResolvedValue(types);
+  const rawTypes = [
+    { id: '1', name: 'Blocks', inward: 'is blocked by', outward: 'blocks', self: 'https://x/rest/api/3/issueLinkType/1' },
+  ];
+
+  it('emits slim link types as JSON by default', async () => {
+    listLinkTypesMock.mockResolvedValue(rawTypes);
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     await runLinkTypes({ org: 'acme', json: true });
-    expect(JSON.parse(writes.join(''))).toEqual(types);
+    expect(JSON.parse(writes.join(''))).toEqual([
+      { id: '1', name: 'Blocks', inward: 'is blocked by', outward: 'blocks' },
+    ]);
+  });
+
+  it('emits the raw Jira objects with --raw', async () => {
+    listLinkTypesMock.mockResolvedValue(rawTypes);
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runLinkTypes({ org: 'acme', json: true, raw: true });
+    expect(JSON.parse(writes.join(''))).toEqual(rawTypes);
   });
 
   it('prints name + inward + outward labels on TTY', async () => {
@@ -71,5 +84,12 @@ describe('runLinkTypes', () => {
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     await runLinkTypes({ org: 'acme' });
     expect(loadOrgProfileMock).toHaveBeenCalledWith({ org: 'acme' });
+  });
+
+  it('falls back to the only configured org when -o is omitted', async () => {
+    listLinkTypesMock.mockResolvedValue([]);
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runLinkTypes({});
+    expect(loadOrgProfileMock).toHaveBeenCalledWith({ org: 'solo' });
   });
 });

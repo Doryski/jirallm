@@ -564,7 +564,9 @@ describe('JiraClient.resolveTransition', () => {
     const { client } = captureFetch(() => ({
       json: { transitions: [{ id: '1', name: 'Done', to: { id: '5', name: 'Done' } }] },
     }));
-    await expect(client.resolveTransition('PROJ-1', 'Nope')).rejects.toThrow(/No transition/);
+    await expect(client.resolveTransition('PROJ-1', 'Nope')).rejects.toThrow(
+      'No transition to "Nope" available on PROJ-1. Available statuses: "Done".'
+    );
   });
 });
 
@@ -581,7 +583,7 @@ describe('JiraClient.transitionIssue', () => {
       return { json: {} };
     });
     const result = await client.transitionIssue('PROJ-1', 'In Progress');
-    expect(result).toEqual({ id: '11', name: 'Go' });
+    expect(result).toEqual({ id: '11', name: 'Go', toName: 'In Progress' });
     const post = calls.find((c) => c.method === 'POST');
     expect(post).toBeDefined();
     expect((post!.body as { transition: { id: string } }).transition.id).toBe('11');
@@ -594,7 +596,7 @@ describe('JiraClient.transitionIssue', () => {
       },
     }));
     const result = await client.transitionIssue('PROJ-1', 'in progress', { dryRun: true });
-    expect(result).toEqual({ id: '11', name: 'Go' });
+    expect(result).toEqual({ id: '11', name: 'Go', toName: 'In Progress' });
     expect(calls.every((c) => c.method === 'GET')).toBe(true);
     expect(calls.some((c) => c.method === 'POST')).toBe(false);
   });

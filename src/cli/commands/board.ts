@@ -1,14 +1,16 @@
 import { loadProfile } from '../../lib/config.js';
 import { JiraClient } from '../../lib/jiraClient.js';
+import { resolveOrg } from '../resolveOrg.js';
 import { printJson, shouldOutputJson } from '../jsonOutput.js';
 
 export type BoardIssuesOptions = {
   board: string;
   column?: string;
-  org: string;
+  org?: string;
   project?: string;
   assignee?: string;
   json?: boolean;
+  pick?: string;
 };
 
 type IssueRow = {
@@ -20,13 +22,16 @@ type IssueRow = {
 };
 
 export async function runBoardIssues(opts: BoardIssuesOptions): Promise<void> {
-  const profile = await loadProfile({ org: opts.org, project: opts.project });
+  const profile = await loadProfile({
+    org: resolveOrg(undefined, opts.org, opts.project),
+    project: opts.project,
+  });
   const client = new JiraClient(profile.config, profile.apiToken);
 
   if (!opts.column) {
     const columns = await client.getBoardColumnNames(opts.board);
     if (shouldOutputJson(opts)) {
-      printJson({ board: opts.board, columns });
+      printJson({ board: opts.board, columns }, opts);
       return;
     }
     if (columns.length === 0) {
@@ -43,7 +48,7 @@ export async function runBoardIssues(opts: BoardIssuesOptions): Promise<void> {
   const statusIds = await client.getBoardColumnStatusIds(opts.board, opts.column);
   if (statusIds.length === 0) {
     if (shouldOutputJson(opts)) {
-      printJson([]);
+      printJson([], opts);
       return;
     }
     console.error(`Column "${opts.column}" has no mapped statuses.`);
@@ -84,7 +89,7 @@ export async function runBoardIssues(opts: BoardIssuesOptions): Promise<void> {
   });
 
   if (shouldOutputJson(opts)) {
-    printJson({ board: opts.board, column: opts.column, issues: rows });
+    printJson({ board: opts.board, column: opts.column, issues: rows }, opts);
     return;
   }
 

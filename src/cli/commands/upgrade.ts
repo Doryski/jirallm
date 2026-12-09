@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { confirm, intro, isCancel, note, outro } from '@clack/prompts';
 import { detectJsPackageManagerFromUserAgent } from '../../lib/platform.js';
 import { runInteractive } from '../../lib/runCommand.js';
+import { printJson, shouldOutputJson } from '../jsonOutput.js';
 
 export type InstallMethod =
   | { kind: 'npx' }
@@ -59,8 +60,8 @@ export async function runUpgrade(opts: UpgradeOpts = {}): Promise<void> {
   if (opts.check) {
     const latest = await fetchLatestVersion(name);
     const outdated = latest !== version;
-    if (opts.json) {
-      console.log(JSON.stringify({ current: version, latest, outdated }));
+    if (shouldOutputJson(opts)) {
+      printJson({ current: version, latest, outdated });
     } else {
       console.log(`Current: ${version}`);
       console.log(`Latest:  ${latest}`);

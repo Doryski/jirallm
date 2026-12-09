@@ -1,19 +1,23 @@
 import { loadOrgProfile } from '../../lib/config.js';
 import { JiraClient } from '../../lib/jiraClient.js';
+import { resolveOrg } from '../resolveOrg.js';
 import { printJson, shouldOutputJson } from '../jsonOutput.js';
+import { slimLinkType } from '../../lib/slimMeta.js';
 
 export type LinkTypesOptions = {
-  org: string;
+  org?: string;
   json?: boolean;
+  pick?: string;
+  raw?: boolean;
 };
 
 export async function runLinkTypes(opts: LinkTypesOptions): Promise<void> {
-  const profile = await loadOrgProfile({ org: opts.org });
+  const profile = await loadOrgProfile({ org: resolveOrg(undefined, opts.org) });
   const client = new JiraClient(profile.config, profile.apiToken);
   const types = await client.listLinkTypes();
 
   if (shouldOutputJson(opts)) {
-    printJson(types);
+    printJson(opts.raw ? types : types.map(slimLinkType), opts);
     return;
   }
   if (types.length === 0) {

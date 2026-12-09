@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  formatUnreadableCatalogError,
+  NO_SPRINT_FIELD_ERROR,
+  SPRINT_NONE_IGNORED_WARNING,
   resolveSprintFieldWrite,
   withResolvedSprint,
   type SprintResolveClient,
@@ -10,6 +13,17 @@ function page<T>(values: T[]): JiraPage<T> {
   return { values, startAt: 0, maxResults: 50, total: values.length, isLast: true };
 }
 
+const CATALOG_WITHOUT_SPRINT = [{ id: 'summary', name: 'Summary', custom: false }];
+const noSprintField = () => vi.fn(async (): Promise<string | undefined> => undefined);
+const failingCatalog = () =>
+  vi.fn(async () => {
+    throw Object.assign(new Error('Forbidden'), {
+      isJiraApiError: true,
+      status: 403,
+      statusText: 'Forbidden',
+    });
+  });
+
 const board = (id: number, name: string): JiraBoard => ({ id, name, type: 'scrum' });
 const sprint = (id: number, state: JiraSprint['state']): JiraSprint =>
   ({ id, state, name: `S${id}`, self: '' });
@@ -17,6 +31,7 @@ const sprint = (id: number, state: JiraSprint['state']): JiraSprint =>
 function makeClient(over: Partial<SprintResolveClient> = {}): SprintResolveClient {
   return {
     detectSprintFieldId: vi.fn(async () => 'customfield_10020'),
+    listFields: vi.fn(async () => CATALOG_WITHOUT_SPRINT),
     listBoards: vi.fn(async () => page([board(1, 'Scrum Board')])),
     findBoardByName: vi.fn(async () => board(9, 'Named')),
     listSprints: vi.fn(async () => page([sprint(42, 'active')])),
@@ -122,10 +137,17 @@ describe('resolveSprintFieldWrite', () => {
     expect(client.detectSprintFieldId).toHaveBeenCalled();
   });
 
-  it('errors when the sprint field cannot be resolved', async () => {
-    const client = makeClient({ detectSprintFieldId: vi.fn(async () => undefined) });
+  it('says the site has no Sprint field when the catalog reads fine', async () => {
+    const client = makeClient({ detectSprintFieldId: noSprintField() });
     await expect(resolveSprintFieldWrite(client, '5', { projectKey: 'PROJ' })).rejects.toThrow(
-      /Could not detect the Sprint field/
+      NO_SPRINT_FIELD_ERROR
+    );
+  });
+
+  it('says the catalog could not be read, with the HTTP status', async () => {
+    const client = makeClient({ detectSprintFieldId: noSprintField(), listFields: failingCatalog() });
+    await expect(resolveSprintFieldWrite(client, '5', { projectKey: 'PROJ' })).rejects.toThrow(
+      formatUnreadableCatalogError('HTTP 403 Forbidden')
     );
   });
 
@@ -141,9 +163,9 @@ describe('withResolvedSprint', () => {
   it('is a no-op when sprint is undefined', async () => {
     const client = makeClient();
     const existing = { customfield_10050: { value: 'High' } };
-    expect(await withResolvedSprint(client, existing, undefined, { projectKey: 'PROJ' })).toBe(
-      existing
-    );
+    const res = await withResolvedSprint(client, existing, undefined, { projectKey: 'PROJ' });
+    expect(res.customFields).toBe(existing);
+    expect(res.warnings).toEqual([]);
     expect(client.detectSprintFieldId).not.toHaveBeenCalled();
   });
 
@@ -155,13 +177,40 @@ describe('withResolvedSprint', () => {
       '42',
       { projectKey: 'PROJ' }
     );
-    expect(res).toEqual({ customfield_10050: { value: 'High' }, customfield_10020: 42 });
+    expect(res).toEqual({
+      customFields: { customfield_10050: { value: 'High' }, customfield_10020: 42 },
+      warnings: [],
+    });
   });
 
   it('starts a fresh map when there are no --field values', async () => {
     const client = makeClient();
     expect(await withResolvedSprint(client, undefined, 'none', { projectKey: 'PROJ' })).toEqual({
-      customfield_10020: null,
+      customFields: { customfield_10020: null },
+      warnings: [],
     });
+  });
+
+  it('makes "none" a no-op with a warning when the site has no Sprint field', async () => {
+    const client = makeClient({ detectSprintFieldId: noSprintField() });
+    const existing = { customfield_10050: 1 };
+    expect(await withResolvedSprint(client, existing, 'none', { projectKey: 'PROJ' })).toEqual({
+      customFields: existing,
+      warnings: [SPRINT_NONE_IGNORED_WARNING],
+    });
+  });
+
+  it('still errors on "none" when the field catalog cannot be read', async () => {
+    const client = makeClient({ detectSprintFieldId: noSprintField(), listFields: failingCatalog() });
+    await expect(
+      withResolvedSprint(client, undefined, 'none', { projectKey: 'PROJ' })
+    ).rejects.toThrow(/Could not read the Jira field catalog \(HTTP 403 Forbidden\)/);
+  });
+
+  it('errors with the no-Sprint-field message for a sprint id', async () => {
+    const client = makeClient({ detectSprintFieldId: noSprintField() });
+    await expect(
+      withResolvedSprint(client, undefined, '7', { projectKey: 'PROJ' })
+    ).rejects.toThrow(/has no Sprint field.*Drop --sprint/);
   });
 });

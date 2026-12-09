@@ -27,14 +27,17 @@ import {
   runEditComment,
 } from './commands/comment.js';
 import { runBoardIssues } from './commands/board.js';
-import { runTransition } from './commands/transition.js';
+import { pickTargetStatus, runTransition } from './commands/transition.js';
+import { RootCommand } from './unknownCommand.js';
 import { runWorklog } from './commands/worklog.js';
+import { runDeleteWorklog, runEditWorklog, runWorklogList } from './commands/worklogManage.js';
 import { runSearch } from './commands/search.js';
 import { runProjects } from './commands/projects.js';
 import { runBoards } from './commands/boards.js';
 import { runSprints } from './commands/sprints.js';
 import { runIssueTypes } from './commands/issuetypes.js';
 import { runComponents } from './commands/components.js';
+import { runProjectMeta } from './commands/projectMeta.js';
 import { runVersions } from './commands/versions.js';
 import { runFields } from './commands/fields.js';
 import { runLinkTypes } from './commands/linktypes.js';
@@ -59,6 +62,16 @@ import type { CustomFieldDefs, FieldSelector } from '../lib/exportFields.js';
 import { assertSecureBaseUrl, isSameOrigin } from '../lib/baseUrl.js';
 import { VIDEO_FRAME_LIMITS, integerInRangeProblem, type IntegerRange } from '../lib/configSchema.js';
 import { readTokenFromStdin } from './stdin.js';
+import {
+  dryRunOption,
+  jsonOption,
+  keepAttachmentsOption,
+  orgOption,
+  pickOption,
+  projectOption,
+  rawOption,
+  yesOption,
+} from './options.js';
 
 type ExportFlags = {
   org?: string;
@@ -77,6 +90,7 @@ type ExportFlags = {
   dryRun?: boolean;
   withHistory?: boolean;
   withWorklog?: boolean;
+  json?: boolean;
 };
 
 /** Drops repeated issue keys case-insensitively, keeping each key's first spelling and position. */
@@ -344,7 +358,7 @@ async function runExport(rawArgs: string[], flags: ExportFlags, program: Command
 }
 
 export function buildProgram(): Command {
-const program = new Command();
+const program = new RootCommand();
 program.enablePositionalOptions();
 
 const pkg = createRequire(import.meta.url)('../../package.json') as {
@@ -364,48 +378,56 @@ if (!process.argv.includes('--json')) {
   });
 }
 
-function addExportOptions(cmd: Command): Command {
-  return cmd
-    .option('-o, --org <name>', 'Organization name from config (auto-resolved from issue prefix if unique)')
-    .option('-P, --project <key>', 'Project key override')
-    .option('--output-dir <path>', 'Output directory (default: ./jira-export)')
-    .option(
+function exportOptions(): Option[] {
+  return [
+    orgOption({ description: 'Organization name from config (auto-resolved from issue prefix if unique)' }),
+    projectOption({ description: 'Project key override' }),
+    new Option('--output-dir <path>', 'Output directory (default: ./jira-export)'),
+    new Option(
       '--base-url <url>',
       "Jira base URL (overrides config; https only). A host other than the org's configured one requires --token-stdin"
-    )
-    .option('--user-email <email>', 'Jira user email (overrides config)')
-    .option(
+    ),
+    new Option('--user-email <email>', 'Jira user email (overrides config)'),
+    new Option(
       '--token-stdin',
       'Read the API token from piped stdin instead of the keychain — a switch that takes no value (e.g. `pbpaste | jirallm PROJ-123 --token-stdin`)'
-    )
-    .addOption(new Option('--api-token <token>').hideHelp())
-    .option('--no-video-frames', 'Disable video frame extraction')
-    .option(
+    ),
+    new Option('--api-token <token>').hideHelp(),
+    new Option('--no-video-frames', 'Disable video frame extraction'),
+    new Option(
       '--fps <n>',
-      `Frame extraction FPS (${VIDEO_FRAME_LIMITS.fps.min}-${VIDEO_FRAME_LIMITS.fps.max}, default ${DEFAULT_EXPORT_FPS})`,
-      integerInRange(VIDEO_FRAME_LIMITS.fps)
-    )
-    .option(
+      `Frame extraction FPS (${VIDEO_FRAME_LIMITS.fps.min}-${VIDEO_FRAME_LIMITS.fps.max}, default ${DEFAULT_EXPORT_FPS})`
+    ).argParser(integerInRange(VIDEO_FRAME_LIMITS.fps)),
+    new Option(
       '--max-frames <n>',
-      `Max frames kept per video (${VIDEO_FRAME_LIMITS.maxFrames.min}-${VIDEO_FRAME_LIMITS.maxFrames.max}, default ${DEFAULT_EXPORT_MAX_FRAMES})`,
-      integerInRange(VIDEO_FRAME_LIMITS.maxFrames)
-    )
-    .option('--include-subtasks', 'Fetch subtask metadata (may already be enabled via org config).')
-    .option(
+      `Max frames kept per video (${VIDEO_FRAME_LIMITS.maxFrames.min}-${VIDEO_FRAME_LIMITS.maxFrames.max}, default ${DEFAULT_EXPORT_MAX_FRAMES})`
+    ).argParser(integerInRange(VIDEO_FRAME_LIMITS.maxFrames)),
+    new Option('--include-subtasks', 'Fetch subtask metadata (may already be enabled via org config).'),
+    new Option(
       '--include-parent',
       'Also export the parent issue as its own bundle, walking the whole ancestor chain (without this, the parent only appears as a `parent:` frontmatter line).'
-    )
-    .option(
+    ),
+    new Option(
       '--fields <list>',
       'Comma-separated friendly field names to include in frontmatter. Use +name to add a field to the current set and -name to remove one, or "all" | "default" | "minimal". Unrecognised names are an error.'
-    )
-    .option('--with-history', 'Include full field-change history (not just status changes)')
-    .option('--with-worklog', 'Include worklogs')
-    .option('--dry-run', 'Resolve config & print plan without calling Jira or writing files');
+    ),
+    new Option('--with-history', 'Include full field-change history (not just status changes)'),
+    new Option('--with-worklog', 'Include worklogs'),
+    dryRunOption({ description: 'Resolve config & print plan without calling Jira or writing files' }),
+    jsonOption({ errorsOnly: true }),
+  ];
+}
+
+function addExportOptions(cmd: Command, { hidden = false } = {}): Command {
+  return exportOptions().reduce(
+    (target, option) => target.addOption(hidden ? option.hideHelp() : option),
+    cmd
+  );
 }
 
 addExportOptions(
-  program.argument('[issue-keys...]', 'Jira issue keys, e.g. PROJ-123 or acme/PROJ-123')
+  program.argument('[issue-keys...]', 'Jira issue keys to export, e.g. PROJ-123 or acme/PROJ-123'),
+  { hidden: true }
 )
   .action(async (keys: string[], flags: ExportFlags) => {
     await runExport(keys, flags, program);
@@ -413,39 +435,46 @@ addExportOptions(
   .addHelpText(
     'after',
     `
-Read-command output auto-switches to JSON when piped (stdout is not a TTY);
-pass --json to force it explicitly.
+Org: from an acme/ prefix, -o, the issue/project key, or the only configured org.
+Read output is JSON when piped. Flags go AFTER the command name.
+--pick a,b.c,items[].key prints only those fields (one string prints raw).
 
 Examples:
-  $ jirallm init
-  $ jirallm PROJ-123                       # auto-resolves org from PROJ prefix
-  $ jirallm acme/PROJ-123                  # disambiguate when multiple orgs have PROJ
-  $ jirallm --org acme PROJ-123            # or pass --org when multiple orgs have PROJ
-  $ jirallm PROJ-123 PROJ-124 --output-dir ./context
-  $ jirallm PROJ-123 --no-video-frames
-  $ jirallm PROJ-123 --fps 2 --max-frames 6
-  $ jirallm PROJ-123 --include-subtasks
-  $ jirallm PROJ-123 --include-parent
-  $ pbpaste | jirallm PROJ-123 --token-stdin
-  $ jirallm export PROJ-123
-  $ jirallm fetch PROJ-123 --with-comments --with-history
-  $ jirallm fetch PROJ-123 --full
-  $ jirallm doctor --org acme
-  $ jirallm setup
-  $ jirallm orgs list
+  $ jirallm PROJ-123                  # export; see \`jirallm export --help\`
+  $ jirallm fetch PROJ-123 --pick url
+  $ jirallm search 'statusCategory != Done' -P PROJ --pick issues[].key
+  $ jirallm transition PROJ-123 "In Review"
+  $ jirallm comment PROJ-123 --file ./note.md
+  $ jirallm create -P PROJ -t Task -s "Title" -d "Body"
+  $ jirallm project:meta PROJ -t Bug
+  $ jirallm comment:ls PROJ-123 --pick comments[].id
 
-Run \`jirallm <command> --help\` for command-specific options.
+Run \`jirallm <command> --help\` for command options.
 `
   );
 
 addExportOptions(program.command('export [issue-keys...]'))
+  .summary('Export issues as bundles')
   .description('Export issues as LLM-ready context bundles (same as the default command).')
   .action(async (keys: string[], flags: ExportFlags) => {
     await runExport(keys, flags, program);
-  });
+  })
+  .addHelpText(
+    'after',
+    `
+Examples:
+  $ jirallm export PROJ-123                   # org auto-resolved from the PROJ prefix
+  $ jirallm export acme/PROJ-123              # disambiguate when several orgs have PROJ
+  $ jirallm export PROJ-123 PROJ-124 --output-dir ./context
+  $ jirallm export PROJ-123 --fps 2 --max-frames 6
+  $ jirallm export PROJ-123 --no-video-frames --include-parent
+  $ pbpaste | jirallm export PROJ-123 --token-stdin
+`
+  );
 
 program
   .command('init')
+  .summary('Set up an org and token')
   .description('Interactive setup wizard — creates an org or adds a project, and stores the API token in your OS keychain')
   .option('--org <name>', 'Organization name (skips the wizard)')
   .option('--base-url <url>', 'Jira base URL (skips the wizard)')
@@ -455,7 +484,8 @@ program
     '--token-stdin',
     'Read the API token from piped stdin — a switch that takes no value (e.g. `pbpaste | jirallm init … --token-stdin`). Without it, the token comes from JIRALLM_API_TOKEN or a masked prompt in a terminal'
   )
-  .option('-y, --yes', 'Skip confirmation prompts (skips the wizard)')
+  .addOption(yesOption({ description: 'Skip confirmation prompts (skips the wizard)' }))
+  .addOption(jsonOption({ errorsOnly: true }))
   .action(
     async (opts: {
       org?: string;
@@ -482,32 +512,36 @@ Examples:
 `
   );
 
-const auth = program.command('auth').description('Manage stored API tokens (per organization)');
+const auth = program.command('auth').summary('Manage API tokens').description('Manage stored API tokens (per organization)');
 auth
   .command('set')
   .description('Store/replace the API token for an organization')
-  .requiredOption('-o, --org <name>', 'Organization name')
+  .addOption(orgOption({ required: true }))
+  .addOption(jsonOption({ errorsOnly: true }))
   .action(async (opts: { org: string }) => {
     await runAuthSet(opts.org);
   });
 auth
   .command('rm')
   .description('Remove the stored API token for an organization')
-  .requiredOption('-o, --org <name>', 'Organization name')
-  .option('-y, --yes', 'Skip confirmation prompt')
+  .addOption(orgOption({ required: true }))
+  .addOption(yesOption())
+  .addOption(jsonOption({ errorsOnly: true }))
   .action(async (opts: { org: string; yes?: boolean }) => {
     await runAuthRm(opts.org, { yes: opts.yes });
   });
 auth
   .command('list')
   .description('List all orgs and the resolved state of their API tokens')
-  .action(async () => {
-    await runAuthList();
+  .addOption(jsonOption())
+  .action(async (opts: { json?: boolean }) => {
+    await runAuthList(opts);
   });
 auth
   .command('status')
   .description('Show whether a token is resolvable for an org (exits non-zero if missing)')
-  .requiredOption('-o, --org <name>', 'Organization name')
+  .addOption(orgOption({ required: true }))
+  .addOption(jsonOption({ errorsOnly: true }))
   .action(async (opts: { org: string }) => {
     await runAuthStatus(opts.org);
   });
@@ -526,20 +560,22 @@ Examples:
 `
 );
 
-const orgs = program.command('orgs').description('Inspect or modify organizations and their projects');
+const orgs = program.command('orgs').summary('List or remove orgs').description('Inspect or modify organizations and their projects');
 orgs
-  .command('list')
+  .command('list', { isDefault: true })
   .description('List all configured organizations and projects')
-  .option('--json', 'Output JSON instead of human-readable')
-  .action(async (opts: { json?: boolean }) => {
+  .addOption(jsonOption())
+  .addOption(pickOption())
+  .action(async (opts: { json?: boolean; pick?: string }) => {
     await runOrgsList(opts);
   });
 orgs
   .command('rm [org]')
   .description('Remove an organization (and its keychain token) along with all its projects')
-  .option('-o, --org <name>', 'Organization name (alias for the positional)')
-  .option('--dry-run', 'Show what would be removed without changing config')
-  .option('-y, --yes', 'Skip confirmation prompt')
+  .addOption(orgOption({ description: 'Organization name (alias for the positional)' }))
+  .addOption(dryRunOption({ description: 'Show what would be removed without changing config' }))
+  .addOption(yesOption())
+  .addOption(jsonOption({ errorsOnly: true }))
   .action(async (orgArg: string | undefined, opts: { org?: string; dryRun?: boolean; yes?: boolean }) => {
     const org = orgArg ?? opts.org;
     if (!org) throw new Error('Organization name is required (positional or --org).');
@@ -549,10 +585,11 @@ const orgProject = orgs.command('project').description('Manage projects within a
 orgProject
   .command('rm')
   .description('Remove a project from an organization')
-  .option('-o, --org <name>', 'Organization name (auto-resolved from the project key if unique)')
-  .option('-P, --project <key>', 'Project key')
+  .addOption(orgOption({ description: 'Organization name (auto-resolved from the project key if unique)' }))
+  .addOption(projectOption())
   .addOption(new Option('-k, --key <key>', 'Project key (alias for --project)').hideHelp())
-  .option('-y, --yes', 'Skip confirmation prompt')
+  .addOption(yesOption())
+  .addOption(jsonOption({ errorsOnly: true }))
   .action(async (opts: { org?: string; project?: string; key?: string; yes?: boolean }) => {
     const projectKey = opts.project ?? opts.key;
     if (!projectKey) throw new Error('Project key is required (-P/--project).');
@@ -562,7 +599,7 @@ orgs.addHelpText(
   'after',
   `
 Examples:
-  $ jirallm orgs list
+  $ jirallm orgs                 # same as \`orgs list\`
   $ jirallm orgs rm acme
   $ jirallm orgs rm --org acme --dry-run
   $ jirallm orgs project rm -P PROJ
@@ -572,11 +609,12 @@ Examples:
 
 program
   .command('doctor')
+  .summary('Check setup and access')
   .description('Check that everything jirallm needs is installed and reachable')
-  .option('-o, --org <name>', 'Organization to use for the Jira reachability check')
-  .option('-P, --project <key>', 'Project key to use for the Jira reachability check')
+  .addOption(orgOption({ description: 'Organization to use for the Jira reachability check' }))
+  .addOption(projectOption({ description: 'Project key to use for the Jira reachability check' }))
   .option('--strict', 'Exit non-zero on warnings as well as failures')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(jsonOption())
   .action(async (opts: { org?: string; project?: string; strict?: boolean; json?: boolean }) => {
     await runDoctor({ org: opts.org, project: opts.project, strict: opts.strict, json: opts.json });
   })
@@ -584,11 +622,13 @@ program
 
 program
   .command('setup')
+  .summary('Install ffmpeg')
   .description('Install missing system dependencies (currently: ffmpeg) with cascading consent')
   .option('--bundled', 'Install ffmpeg-static globally instead of system ffmpeg')
-  .option('-y, --yes', 'Auto-confirm package-manager install (does NOT auto-confirm Homebrew install)')
+  .addOption(yesOption({ description: 'Auto-confirm package-manager install (does NOT auto-confirm Homebrew install)' }))
   .option('--allow-brew', 'Also auto-confirm the Homebrew install step')
-  .option('--dry-run', 'Show what would be installed without running any installer')
+  .addOption(dryRunOption({ description: 'Show what would be installed without running any installer' }))
+  .addOption(jsonOption({ errorsOnly: true }))
   .action(async (opts: { bundled?: boolean; yes?: boolean; allowBrew?: boolean; dryRun?: boolean }) => {
     await runSetup({ bundled: opts.bundled, yes: opts.yes, allowBrew: opts.allowBrew, dryRun: opts.dryRun });
   })
@@ -606,10 +646,11 @@ Examples:
 
 program
   .command('upgrade')
+  .summary('Upgrade jirallm')
   .description('Upgrade jirallm to the latest version (auto-detects npm/pnpm/yarn/Homebrew)')
-  .option('-y, --yes', 'Skip confirmation prompt')
+  .addOption(yesOption())
   .option('--check', 'Print whether an update is available without installing (exits non-zero if outdated)')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(jsonOption())
   .action(async (opts: { yes?: boolean; check?: boolean; json?: boolean }) => {
     try {
       await runUpgrade(opts);
@@ -630,10 +671,11 @@ Examples:
 addImageOptions(
   program
   .command('comment <issue-key>')
+  .summary('Post a comment')
   .description('Post a (possibly multi-part) comment on a Jira issue. Markdown converted to Jira wiki by default.')
   .option('-f, --file <path>', 'Read comment body from a file')
   .option('-t, --text <text>', 'Inline comment text (alternative to --file / stdin)')
-  .option('-o, --org <name>', 'Organization name override')
+  .addOption(orgOption())
   .option('--max-chars <n>', 'Max chars per comment chunk (default 25000)')
   .option('--no-wiki', 'Skip markdown→wiki conversion (post body as-is)')
   .option('--reply-to <commentId>', 'Post as reply to an existing comment (threaded)')
@@ -642,8 +684,8 @@ addImageOptions(
     '--attach <files...>',
     'Upload files and embed them at the end of the comment (images as thumbnails — use --attach-images for full-size images)'
   )
-  .option('--dry-run', 'Show what would be posted without calling Jira')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(dryRunOption({ description: 'Show what would be posted without calling Jira' }))
+  .addOption(jsonOption())
 )
   .action(
     async (
@@ -705,13 +747,15 @@ Examples:
 
 program
   .command('board:issues')
+  .summary('List a board column')
   .description('List issues in a board column. Output JSON with --json for piping into other tools.')
   .requiredOption('-b, --board <name>', 'Board name (case-insensitive match)')
   .option('-c, --column <name>', 'Column name (case-insensitive match); lists all columns when omitted')
-  .requiredOption('-o, --org <name>', 'Organization name from config')
-  .option('-P, --project <key>', 'Project key override (auto-selected when the org has a single project)')
+  .addOption(orgOption({ description: 'Organization name (auto-resolved from -P, or the only configured org)' }))
+  .addOption(projectOption({ description: 'Project key override (auto-selected when the org has a single project)' }))
   .option('-a, --assignee <accountIdOrMe>', 'Filter by assignee. Use "me" for the current user.')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(jsonOption())
+  .addOption(pickOption())
   .action(async (opts: { board: string; column?: string; org: string; project?: string; assignee?: string; json?: boolean }) => {
     try {
       await runBoardIssues(opts);
@@ -729,19 +773,22 @@ Examples:
   );
 
 program
-  .command('transition <issue-key>')
-  .description('Transition a Jira issue to a target status (case-insensitive match on transition to.name, then name).')
-  .option('-t, --to <status>', 'Target status name (e.g. "In Review")')
-  .option('-o, --org <name>', 'Organization name override')
-  .option('-l, --list', 'List available transitions (matched case-insensitively by to.name then name) instead of performing one')
-  .option('--dry-run', 'Resolve the transition and print it without calling Jira')
-  .option('--json', 'Output JSON instead of human-readable')
-  .action(async (issueKey: string, opts: { to?: string; org?: string; list?: boolean; dryRun?: boolean; json?: boolean }) => {
+  .command('transition <issue-key> [status]')
+  .summary('Change issue status')
+  .description('Transition a Jira issue to a target status: exact match on to.name, then name, then a unique whole-word partial match of 3+ characters that never picks a negated status like "Not Done" (case- and accent-insensitive).')
+  .option('-t, --to <status>', 'Target status name (alternative to the [status] positional)')
+  .addOption(orgOption())
+  .option('-l, --list', 'List available transitions instead of performing one (a target matches exactly, then by whole words; case- and accent-insensitive)')
+  .addOption(dryRunOption({ description: 'Resolve the transition and print it without calling Jira' }))
+  .addOption(jsonOption())
+  .addOption(pickOption())
+  .action(async (issueKey: string, status: string | undefined, opts: { to?: string; org?: string; list?: boolean; dryRun?: boolean; json?: boolean; pick?: string }) => {
     try {
-      if (!opts.list && !opts.to) {
-        throw new Error('Either --to <status> or --list is required.');
+      const to = pickTargetStatus(status, opts.to);
+      if (!opts.list && !to) {
+        throw new Error('Either a target status (`transition <issue-key> "<status>"` or --to <status>) or --list is required.');
       }
-      await runTransition(issueKey, { to: opts.to ?? '', org: opts.org, list: opts.list, dryRun: opts.dryRun, json: opts.json });
+      await runTransition(issueKey, { to: to ?? '', org: opts.org, list: opts.list, dryRun: opts.dryRun, json: opts.json, pick: opts.pick });
     } catch (err) {
       exitOnError(err);
     }
@@ -750,20 +797,23 @@ program
     'after',
     `
 Examples:
+  $ jirallm transition PROJ-123 "In Review"
+  $ jirallm transition PROJ-123 review              # unique whole-word match → "In Review"
+  $ jirallm transition PROJ-123 "In Review" --dry-run
   $ jirallm transition PROJ-123 --to "In Review"
-  $ jirallm transition PROJ-123 --to "In Review" --dry-run
   $ jirallm transition PROJ-123 --list
 `
   );
 
 program
   .command('worklog [issue-key] [duration]')
+  .summary('Log work')
   .description('Log work to Jira. Quick form: `worklog PROJ-123 "1h 30m"`. Batch form: JSON array on stdin or --file.')
   .option('-f, --file <path>', 'Read JSON array from a file (default: stdin)')
-  .option('-o, --org <name>', 'Default org for entries without an org/ prefix or "org" field')
+  .addOption(orgOption({ description: 'Default org for entries without an org/ prefix or "org" field' }))
   .option('--no-wiki', 'Skip markdown→wiki conversion of description')
-  .option('--dry-run', 'Validate and print what would be posted, without calling Jira')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(dryRunOption({ description: 'Validate and print what would be posted, without calling Jira' }))
+  .addOption(jsonOption())
   .action(async (issueKey: string | undefined, duration: string | undefined, opts: { file?: string; org?: string; wiki?: boolean; dryRun?: boolean; json?: boolean }) => {
     try {
       await runWorklog({
@@ -804,14 +854,16 @@ Examples:
   );
 
 program
-  .command('comment:rm <issue-key> <comment-id>')
-  .description('Delete a comment from a Jira issue')
-  .option('-o, --org <name>', 'Organization name override')
-  .option('--dry-run', 'Show what would be deleted without calling Jira')
-  .option('-y, --yes', 'Skip confirmation prompt')
-  .action(async (issueKey: string, commentId: string, opts: { org?: string; dryRun?: boolean; yes?: boolean }) => {
+  .command('worklog:ls <issue-key>')
+  .summary('List worklogs')
+  .description('List worklogs on a Jira issue (id, author, started, time spent, comment, url)')
+  .addOption(orgOption())
+  .option('--mine', 'Only worklogs logged by the current user')
+  .addOption(jsonOption())
+  .addOption(pickOption())
+  .action(async (issueKey: string, opts: { org?: string; mine?: boolean; json?: boolean; pick?: string }) => {
     try {
-      await runDeleteComment(issueKey, commentId, { org: opts.org, dryRun: opts.dryRun, yes: opts.yes });
+      await runWorklogList(issueKey, opts);
     } catch (err) {
       exitOnError(err);
     }
@@ -820,21 +872,127 @@ program
     'after',
     `
 Examples:
+  $ jirallm worklog:ls PROJ-123
+  $ jirallm worklog:ls PROJ-123 --mine --json
+  $ jirallm worklog:ls PROJ-123 --pick worklogs[].id
+`
+  );
+
+program
+  .command('worklog:rm <issue-key> <worklog-id>')
+  .summary('Delete a worklog')
+  .description('Delete a worklog from a Jira issue (shows it first, then asks for confirmation)')
+  .addOption(orgOption())
+  .addOption(dryRunOption({ description: 'Show the worklog that would be deleted without calling Jira' }))
+  .addOption(yesOption())
+  .addOption(jsonOption())
+  .action(async (issueKey: string, worklogId: string, opts: { org?: string; dryRun?: boolean; yes?: boolean; json?: boolean }) => {
+    try {
+      await runDeleteWorklog(issueKey, worklogId, opts);
+    } catch (err) {
+      exitOnError(err);
+    }
+  })
+  .addHelpText(
+    'after',
+    `
+Find the worklog id with \`jirallm worklog:ls <issue-key>\`.
+
+Examples:
+  $ jirallm worklog:rm PROJ-123 10042 --dry-run
+  $ jirallm worklog:rm PROJ-123 10042
+  $ jirallm worklog:rm PROJ-123 10042 --yes --json
+`
+  );
+
+program
+  .command('worklog:edit <issue-key> <worklog-id> [duration]')
+  .summary('Edit a worklog')
+  .description('Edit a worklog: change its duration, start time and/or description (at least one is required)')
+  .addOption(orgOption())
+  .option('--started <datetime>', 'New start time (ISO 8601, e.g. 2026-05-23T09:00:00+02:00)')
+  .option('-d, --description <markdown>', 'New description (markdown; replaces the existing one)')
+  .option('--no-wiki', 'Skip markdown→wiki conversion of --description')
+  .addOption(dryRunOption({ description: 'Show the updated worklog without calling Jira' }))
+  .addOption(jsonOption())
+  .action(async (issueKey: string, worklogId: string, duration: string | undefined, opts: { org?: string; started?: string; description?: string; wiki?: boolean; dryRun?: boolean; json?: boolean }) => {
+    try {
+      await runEditWorklog(issueKey, worklogId, {
+        org: opts.org,
+        duration,
+        started: opts.started,
+        description: opts.description,
+        noWiki: opts.wiki === false,
+        dryRun: opts.dryRun,
+        json: opts.json,
+      });
+    } catch (err) {
+      exitOnError(err);
+    }
+  })
+  .addHelpText(
+    'after',
+    `
+Duration accepts seconds, "1h 30m" or "PT1H30M". Unchanged fields keep their current values.
+
+Examples:
+  $ jirallm worklog:edit PROJ-123 10042 "2h"
+  $ jirallm worklog:edit PROJ-123 10042 --started 2026-05-23T09:00:00+02:00
+  $ jirallm worklog:edit PROJ-123 10042 -d "Reviewed **PR #42**" --dry-run
+  $ jirallm worklog:edit PROJ-123 10042 "45m" -d "Pairing" --json
+`
+  );
+
+program
+  .command('comment:rm <issue-key> <comment-id>')
+  .summary('Delete a comment')
+  .description('Delete a comment from a Jira issue')
+  .addOption(orgOption())
+  .addOption(dryRunOption({ description: 'Show what would be deleted (comment and orphaned attachments) without changing Jira' }))
+  .addOption(yesOption())
+  .addOption(keepAttachmentsOption())
+  .addOption(jsonOption())
+  .action(async (issueKey: string, commentId: string, opts: { org?: string; dryRun?: boolean; yes?: boolean; keepAttachments?: boolean; json?: boolean }) => {
+    try {
+      await runDeleteComment(issueKey, commentId, {
+        org: opts.org,
+        dryRun: opts.dryRun,
+        yes: opts.yes,
+        keepAttachments: opts.keepAttachments,
+        json: opts.json,
+      });
+    } catch (err) {
+      exitOnError(err);
+    }
+  })
+  .addHelpText(
+    'after',
+    `
+Attachments embedded in the deleted comment are deleted too when nothing else on the
+issue (description or another comment) still embeds them. Attachments never embedded in
+the comment are not touched. --keep-attachments skips this cleanup. --dry-run lists the
+exact attachments that would be deleted (attachmentsToDelete) and kept (keptAttachments).
+JSON output reports deletedAttachments, keptAttachments and, on failure, cleanupErrors.
+
+Examples:
   $ jirallm comment:rm PROJ-123 26215
   $ jirallm comment:rm acme/PROJ-123 26215 --dry-run
   $ jirallm comment:rm PROJ-123 26215 --yes
+  $ jirallm comment:rm PROJ-123 26215 --yes --keep-attachments
 `
   );
 
 program
   .command('comment:ls <issue-key>')
+  .summary('List comments')
   .description('List comments on a Jira issue.')
-  .option('-o, --org <name>', 'Organization name override')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(orgOption())
+  .addOption(jsonOption())
+  .addOption(pickOption())
   .option('--rendered', 'Include renderedBody (Jira-rendered HTML) per comment; implies JSON')
-  .action(async (issueKey: string, opts: { org?: string; json?: boolean; rendered?: boolean }) => {
+  .action(async (issueKey: string, opts: { org?: string; json?: boolean; pick?: string; rendered?: boolean }) => {
     try {
-      await runCommentList(issueKey, { org: opts.org, json: opts.json, rendered: opts.rendered });
+      await runCommentList(issueKey, { org: opts.org, json: opts.json, pick: opts.pick, rendered: opts.rendered });
     } catch (err) {
       exitOnError(err);
     }
@@ -848,15 +1006,17 @@ confirm a wiki-markup comment rendered correctly. It implies JSON output.
 Examples:
   $ jirallm comment:ls PROJ-123
   $ jirallm comment:ls acme/PROJ-123 --json
-  $ jirallm comment:ls PROJ-123 --rendered | jq -r '.comments[].renderedBody'
+  $ jirallm comment:ls PROJ-123 --rendered --pick comments[].renderedBody
+  $ jirallm comment:ls PROJ-123 --pick comments[].id
 `
   );
 
 addImageOptions(
   program
   .command('comment:edit <issue-key> <comment-id>')
+  .summary('Edit a comment')
   .description('Edit an existing comment (replaces its body).')
-  .option('-o, --org <name>', 'Organization name override')
+  .addOption(orgOption())
   .option('-f, --file <path>', 'Read the new comment body (markdown) from a file')
   .option('-t, --text <text>', 'New comment body (markdown) as a string')
   .option('--no-wiki', 'Send the body as-is (skip markdown → wiki conversion)')
@@ -864,8 +1024,10 @@ addImageOptions(
     '--attach <files...>',
     'Upload files and embed them at the end of the comment (images as thumbnails — use --attach-images for full-size images)'
   )
-  .option('--dry-run', 'Show the new body without calling Jira')
-  .option('--json', 'Output JSON instead of human-readable')
+  .option('--drop-media', 'Drop media already embedded in the comment instead of keeping them')
+  .addOption(keepAttachmentsOption())
+  .addOption(dryRunOption({ description: 'Show the new body and the attachments to check without changing Jira' }))
+  .addOption(jsonOption())
 )
   .action(
     async (
@@ -880,6 +1042,8 @@ addImageOptions(
         attachImages?: string[]; attachMedia?: string[];
         imageLayout?: string;
         imageWidth?: string;
+        dropMedia?: boolean;
+        keepAttachments?: boolean;
         dryRun?: boolean;
         json?: boolean;
       }
@@ -895,6 +1059,8 @@ addImageOptions(
           attachMedia: opts.attachMedia,
           imageLayout: opts.imageLayout,
           imageWidth: opts.imageWidth,
+          dropMedia: opts.dropMedia,
+          keepAttachments: opts.keepAttachments,
           dryRun: opts.dryRun,
           json: opts.json,
         });
@@ -909,6 +1075,17 @@ addImageOptions(
 The new body is read from --file, then --text, then stdin (in that order).
 Markdown is converted to Jira wiki markup unless --no-wiki is passed.
 --attach uploads new files and appends embeds to the body (existing attachments are kept).
+Media already embedded in the comment stay, appended after the new body in their original
+order with their layout and width. A media block is replaced instead when a new --attach,
+--attach-images or --attach-media spec has the same file name or caption. --drop-media
+removes all existing embedded media.
+Attachments embedded in the old body that the edit replaces or drops are deleted when
+nothing on the issue (description, any comment, the edited comment itself) still embeds
+them; attachments never embedded in the comment are not touched. --keep-attachments skips
+this cleanup. --dry-run cannot predict the rendered new body, so it lists the candidates as
+attachmentsToCheck (deleted unless the new comment still embeds them) plus the ones kept
+because another place embeds them. If the update fails, files uploaded by this run are
+deleted again. JSON output reports deletedAttachments, keptAttachments and cleanupErrors.
 
 Examples:
   $ jirallm comment:edit PROJ-123 26215 --text "Updated note"
@@ -917,6 +1094,8 @@ Examples:
   $ jirallm comment:edit PROJ-123 26215 --file ./qa.md --attach-images after.png:"After the fix"
   $ echo "new body" | jirallm comment:edit acme/PROJ-123 26215
   $ jirallm comment:edit PROJ-123 26215 --text "wip" --dry-run --json
+  $ jirallm comment:edit PROJ-123 26215 --text "Text only" --drop-media
+  $ jirallm comment:edit PROJ-123 26215 --text "New shot" --attach-media red.png --keep-attachments
 `
   );
 
@@ -938,7 +1117,7 @@ function addImageOptions(cmd: Command): Command {
   return cmd
     .option(
       '--attach-images <spec...>',
-      'Upload media and embed it inline (images/videos sized as ADF mediaSingle, other files as compact tiles). Format: file.png or file.png:"caption"'
+      'Upload media and embed it inline (images/videos sized as ADF mediaSingle, other files as compact tiles). Format: file.png, file.png:"caption" or file.png:caption. All paths are checked before anything is uploaded'
     )
     .option(
       '--attach-media <spec...>',
@@ -956,8 +1135,10 @@ function addImageOptions(cmd: Command): Command {
 
 program
   .command('search <jql>')
+  .summary('Search issues by JQL')
   .description('Search issues by JQL (single page; pass --cursor for next page).')
-  .option('-o, --org <name>', 'Organization name')
+  .addOption(orgOption({ description: 'Organization name (inferred from -P, the JQL project keys, or the only configured org)' }))
+  .addOption(projectOption({ description: 'Scope the JQL to this project: project = KEY AND (<jql>)' }))
   .option('--limit <n>', 'Page size (default 50)')
   .option('--cursor <token>', 'Next page token from prior search')
   .option('--next-page-token <token>', 'Alias for --cursor')
@@ -969,7 +1150,8 @@ program
     '--description-format <format>',
     `How an opt-in \`description\` is rendered in JSON rows: ${DESCRIPTION_FORMATS.join('|')} (default: ${DEFAULT_DESCRIPTION_FORMAT}); \`adf\`/\`both\` expose the raw ADF under \`descriptionAdf\``
   )
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(jsonOption())
+  .addOption(pickOption())
   .action(async (jql: string, opts: Omit<import('./commands/search.js').SearchOptions, 'jql'>) => {
     try {
       const { nextPageToken, ...rest } = opts;
@@ -1040,7 +1222,12 @@ Markdown on every row of a page, which is why \`markdown\` is the default and
 why the field is not in any preset. Passing --description-format without
 \`description\` in the resolved field set is an error rather than a no-op.
 
+Without --org, the org comes from -P, then from project keys in the JQL, then
+from the only configured org.
+
 Examples:
+  $ jirallm search 'project = PROJ AND statusCategory != Done'   # org inferred from PROJ
+  $ jirallm search 'assignee = currentUser() ORDER BY updated DESC' -P PROJ   # → project = PROJ AND (…) ORDER BY …
   $ jirallm search 'assignee = currentUser() AND statusCategory != Done' -o acme --json
   $ jirallm search 'project = PROJ AND sprint in openSprints()' -o acme --limit 25
   $ jirallm search 'project = PROJ' -o acme --cursor eyJsYXN0SXNzdWVLZXkiOi4uLn0= --json
@@ -1055,13 +1242,16 @@ Examples:
 
 program
   .command('projects')
+  .summary('List projects')
   .description('List projects accessible in an org.')
-  .requiredOption('-o, --org <name>', 'Organization name')
+  .addOption(orgOption({ description: 'Organization name (defaults to the only configured org)' }))
   .option('--query <text>', 'Filter by name/key substring')
   .option('--limit <n>', 'Page size')
   .option('--start-at <n>', 'Pagination offset')
-  .option('--json', 'Output JSON instead of human-readable')
-  .action(async (opts: { org: string; query?: string; limit?: string; startAt?: string; json?: boolean }) => {
+  .addOption(jsonOption())
+  .addOption(pickOption())
+  .addOption(rawOption())
+  .action(async (opts: { org?: string; query?: string; limit?: string; startAt?: string; json?: boolean; pick?: string; raw?: boolean }) => {
     try { await runProjects(opts); } catch (err) { exitOnError(err); }
   })
   .addHelpText(
@@ -1076,14 +1266,16 @@ Examples:
 
 program
   .command('boards')
+  .summary('List agile boards')
   .description('List agile boards in an org.')
-  .option('-o, --org <name>', 'Organization name (auto-resolved from the -P project key when it maps to a unique org)')
-  .option('-P, --project <key>', 'Filter by project key')
+  .addOption(orgOption({ description: 'Organization name (auto-resolved from the -P project key when it maps to a unique org)' }))
+  .addOption(projectOption({ description: 'Filter by project key' }))
   .option('-t, --type <type>', 'scrum | kanban | simple')
   .option('-n, --name <name>', 'Name substring filter')
   .option('--limit <n>', 'Page size')
   .option('--start-at <n>', 'Pagination offset')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(jsonOption())
+  .addOption(pickOption())
   .action(async (opts: { org?: string; project?: string; type?: 'scrum' | 'kanban' | 'simple'; name?: string; limit?: string; startAt?: string; json?: boolean }) => {
     try { await runBoards(opts); } catch (err) { exitOnError(err); }
   })
@@ -1102,12 +1294,14 @@ Examples:
 
 program
   .command('sprints <board-id>')
+  .summary('List sprints of a board')
   .description('List sprints on a board.')
-  .requiredOption('-o, --org <name>', 'Organization name')
+  .addOption(orgOption({ description: 'Organization name (defaults to the only configured org)' }))
   .option('-s, --state <state>', 'active | future | closed')
   .option('--limit <n>', 'Page size')
   .option('--start-at <n>', 'Pagination offset')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(jsonOption())
+  .addOption(pickOption())
   .action(async (boardId: string, opts: { org: string; state?: 'active' | 'future' | 'closed'; limit?: string; startAt?: string; json?: boolean }) => {
     try { await runSprints({ boardId, ...opts }); } catch (err) { exitOnError(err); }
   })
@@ -1124,11 +1318,14 @@ Examples:
 
 program
   .command('issuetypes')
+  .summary('List issue types')
   .description('List issue types (project-scoped if --project provided).')
-  .option('-o, --org <name>', 'Organization name (auto-resolved from the -P project key when it maps to a unique org)')
-  .option('-P, --project <key>', 'Project key (auto-selected when the org has a single project)')
-  .option('--json', 'Output JSON instead of human-readable')
-  .action(async (opts: { org?: string; project?: string; json?: boolean }) => {
+  .addOption(orgOption({ description: 'Organization name (auto-resolved from the -P project key when it maps to a unique org)' }))
+  .addOption(projectOption({ description: 'Project key (auto-selected when the org has a single project)' }))
+  .addOption(jsonOption())
+  .addOption(pickOption())
+  .addOption(rawOption())
+  .action(async (opts: { org?: string; project?: string; json?: boolean; pick?: string; raw?: boolean }) => {
     try { await runIssueTypes(opts); } catch (err) { exitOnError(err); }
   })
   .addHelpText(
@@ -1144,11 +1341,14 @@ Examples:
 
 program
   .command('components')
+  .summary('List components')
   .description('List components defined on a project.')
-  .option('-o, --org <name>', 'Organization name (auto-resolved from the project key if unique)')
-  .option('-P, --project <key>', 'Project key (auto-selected when the org has a single project)')
-  .option('--json', 'Output JSON instead of human-readable')
-  .action(async (opts: { org?: string; project?: string; json?: boolean }) => {
+  .addOption(orgOption({ description: 'Organization name (auto-resolved from the project key if unique)' }))
+  .addOption(projectOption({ description: 'Project key (auto-selected when the org has a single project)' }))
+  .addOption(jsonOption())
+  .addOption(pickOption())
+  .addOption(rawOption())
+  .action(async (opts: { org?: string; project?: string; json?: boolean; pick?: string; raw?: boolean }) => {
     try { await runComponents(opts); } catch (err) { exitOnError(err); }
   })
   .addHelpText(
@@ -1163,12 +1363,39 @@ Examples:
   );
 
 program
+  .command('project:meta <project-key>')
+  .summary('Project metadata for create')
+  .description('Show issue types, components, versions, statuses, the sprint field and required fields of a project in one call.')
+  .addOption(orgOption({ description: 'Organization name (auto-resolved from the project key if unique)' }))
+  .option('-t, --type <issueType>', 'Also list the required create fields for this issue type')
+  .addOption(jsonOption())
+  .addOption(pickOption())
+  .action(async (projectKey: string, opts: { org?: string; type?: string; json?: boolean; pick?: string }) => {
+    try { await runProjectMeta({ projectKey, ...opts }); } catch (err) { exitOnError(err); }
+  })
+  .addHelpText(
+    'after',
+    `
+Use this before \`jirallm create\` to learn every valid --type, --components, --fix-versions
+and status value, plus the fields a given issue type requires (project, issuetype and
+summary are left out, since create always sets them).
+
+Examples:
+  $ jirallm project:meta PROJ --json
+  $ jirallm project:meta PROJ -t Bug --pick requiredFields
+`
+  );
+
+program
   .command('versions')
+  .summary('List versions')
   .description('List versions defined on a project.')
-  .option('-o, --org <name>', 'Organization name (auto-resolved from the project key if unique)')
-  .option('-P, --project <key>', 'Project key (auto-selected when the org has a single project)')
-  .option('--json', 'Output JSON instead of human-readable')
-  .action(async (opts: { org?: string; project?: string; json?: boolean }) => {
+  .addOption(orgOption({ description: 'Organization name (auto-resolved from the project key if unique)' }))
+  .addOption(projectOption({ description: 'Project key (auto-selected when the org has a single project)' }))
+  .addOption(jsonOption())
+  .addOption(pickOption())
+  .addOption(rawOption())
+  .action(async (opts: { org?: string; project?: string; json?: boolean; pick?: string; raw?: boolean }) => {
     try { await runVersions(opts); } catch (err) { exitOnError(err); }
   })
   .addHelpText(
@@ -1184,12 +1411,15 @@ Examples:
 
 program
   .command('fields')
+  .summary('List custom fields')
   .description('List custom fields (and select options with --type) for use with --field.')
-  .option('-o, --org <name>', 'Organization name (auto-resolved from the -P project key when it maps to a unique org)')
-  .option('-P, --project <key>', 'Project key (auto-selected when the org has a single project)')
+  .addOption(orgOption({ description: 'Organization name (auto-resolved from the -P project key when it maps to a unique org)' }))
+  .addOption(projectOption({ description: 'Project key (auto-selected when the org has a single project)' }))
   .option('-t, --type <issueType>', 'Show create-screen fields + allowed values for this issue type')
-  .option('--json', 'Output JSON instead of human-readable')
-  .action(async (opts: { org?: string; project?: string; type?: string; json?: boolean }) => {
+  .addOption(jsonOption())
+  .addOption(pickOption())
+  .addOption(rawOption())
+  .action(async (opts: { org?: string; project?: string; type?: string; json?: boolean; pick?: string; raw?: boolean }) => {
     try { await runFields(opts); } catch (err) { exitOnError(err); }
   })
   .addHelpText(
@@ -1207,10 +1437,13 @@ Examples:
 
 program
   .command('linktypes')
+  .summary('List link types')
   .description('List issue link types available in an org.')
-  .requiredOption('-o, --org <name>', 'Organization name')
-  .option('--json', 'Output JSON instead of human-readable')
-  .action(async (opts: { org: string; json?: boolean }) => {
+  .addOption(orgOption({ description: 'Organization name (defaults to the only configured org)' }))
+  .addOption(jsonOption())
+  .addOption(pickOption())
+  .addOption(rawOption())
+  .action(async (opts: { org?: string; json?: boolean; pick?: string; raw?: boolean }) => {
     try { await runLinkTypes(opts); } catch (err) { exitOnError(err); }
   })
   .addHelpText(
@@ -1226,9 +1459,11 @@ Examples:
 
 program
   .command('me')
+  .summary('Show the current user')
   .description('Show the currently authenticated Jira user.')
-  .requiredOption('-o, --org <name>', 'Organization name')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(orgOption({ description: 'Organization name (defaults to the only configured org)' }))
+  .addOption(jsonOption())
+  .addOption(pickOption())
   .action(async (opts: { org: string; json?: boolean }) => {
     try { await runMe(opts); } catch (err) { exitOnError(err); }
   })
@@ -1240,19 +1475,21 @@ or pass "me" as a shorthand in commands that resolve it (\`assign\`, \`watchers\
 
 Examples:
   $ jirallm me -o acme
-  $ jirallm me -o acme --json | jq -r .accountId
+  $ jirallm me -o acme --pick accountId
 `
   );
 
 program
   .command('users <query>')
+  .summary('Look up users')
   .alias('user')
   .description('Look up Jira users by email, display name or accountId prefix.')
-  .option('-o, --org <name>', 'Organization name')
-  .option('-P, --project <key>', 'Restrict to users assignable in a project')
+  .addOption(orgOption())
+  .addOption(projectOption({ description: 'Restrict to users assignable in a project' }))
   .option('--issue <issue-key>', 'Restrict to users assignable on an issue')
   .option('--limit <n>', 'Maximum results (default 50)')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(jsonOption())
+  .addOption(pickOption())
   .action(async (query: string, opts: { org?: string; project?: string; issue?: string; limit?: string; json?: boolean }) => {
     try { await runUsers({ query, ...opts }); } catch (err) { exitOnError(err); }
   })
@@ -1265,7 +1502,7 @@ Pass "me" as the query to get the authenticated user (same as \`jirallm me\`).
 
 Examples:
   $ jirallm users someone@example.com -o acme
-  $ jirallm users someone@example.com -o acme --json | jq -r '.[0].accountId'
+  $ jirallm users someone@example.com -o acme --pick 0.accountId
   $ jirallm users "Jane Doe" -o acme --json
   $ jirallm users Jane --issue PROJ-123        # only users assignable on that issue
   $ jirallm users Jane -o acme -P PROJ --limit 10
@@ -1274,9 +1511,11 @@ Examples:
 
 program
   .command('fetch <issue-key>')
+  .summary('Fetch one issue')
   .description('Fetch a single issue as JSON or pretty text (no file output).')
-  .option('-o, --org <name>', 'Organization name override')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(orgOption())
+  .addOption(jsonOption())
+  .addOption(pickOption())
   .option('--with-comments', 'Include comments')
   .option('--with-history', 'Include status + field-change history')
   .option('--with-worklog', 'Include worklogs')
@@ -1286,7 +1525,7 @@ program
   .option('--full', 'Include everything (comments, history, worklog, subtasks, links, attachments)')
   .option(
     '--fields <list>',
-    'Field set to include: preset (all|default|minimal), +name to add to the current set, -name to remove from it, or a bare comma list. Unrecognised names are an error.'
+    'Field set to include: preset (all|default|minimal), +name to add to the current set, -name to remove from it, or a bare comma list. A custom field can be named by its Jira display name or customfield_N id without config. Unknown or ambiguous names are an error.'
   )
   .option('--raw', 'Output the complete, untransformed Jira field object (all fields; implies JSON)')
   .option('--rendered', 'Include renderedFields (Jira-rendered HTML for description and other fields; implies raw JSON)')
@@ -1323,23 +1562,24 @@ Examples:
   $ jirallm fetch PROJ-123 --with-comments --with-history
   $ jirallm fetch PROJ-123 --full
   $ jirallm fetch PROJ-123 --fields all --json
-  $ jirallm fetch PROJ-123 --raw | jq '.fields.labels'
-  $ jirallm fetch PROJ-123 --rendered | jq -r '.renderedFields.description'
+  $ jirallm fetch PROJ-123 --raw --pick fields.labels
+  $ jirallm fetch PROJ-123 --rendered --pick renderedFields.description
   $ jirallm fetch PROJ-123 --expand changelog,renderedFields
-  $ jirallm fetch PROJ-123 --json | jq .status
+  $ jirallm fetch PROJ-123 --pick status,url
 `
   );
 
 addImageOptions(
   program
   .command('create')
+  .summary('Create an issue')
   .description('Create a new Jira issue.')
   .option(
     '--attach <files...>',
     'Upload files and embed them at the end of the description (images as thumbnails)'
   )
-  .option('-o, --org <name>', 'Organization name (auto-resolved from the project key if unique)')
-  .option('-P, --project <key>', 'Project key (auto-selected when the org has a single project)')
+  .addOption(orgOption({ description: 'Organization name (auto-resolved from the project key if unique)' }))
+  .addOption(projectOption({ description: 'Project key (auto-selected when the org has a single project)' }))
   .requiredOption('-t, --type <type>', 'Issue type name (e.g. Task, Bug, Story)')
   .requiredOption('-s, --summary <text>', 'Issue summary')
   .option('-d, --description <text>', 'Description (markdown)')
@@ -1359,8 +1599,8 @@ addImageOptions(
   )
   .option('--sprint <id>', 'Sprint field: a sprint id, "active" (board\'s active sprint), or "none" to clear')
   .option('--board <name>', 'Board name to disambiguate --sprint active (when the project has several scrum boards)')
-  .option('--dry-run', 'Show what would be created without calling Jira')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(dryRunOption({ description: 'Show what would be created without calling Jira' }))
+  .addOption(jsonOption())
 )
   .action(async (opts: { org?: string; project?: string; type: string; summary: string; description?: string; descriptionFile?: string; wiki?: boolean; assignee?: string; labels?: string; priority?: string; parent?: string; components?: string[]; fixVersions?: string[]; affectsVersions?: string[]; field?: string[]; sprint?: string; board?: string; attach?: string[]; attachImages?: string[]; attachMedia?: string[]; imageLayout?: string; imageWidth?: string; dryRun?: boolean; json?: boolean }) => {
     try {
@@ -1427,8 +1667,9 @@ Examples:
 addImageOptions(
   program
   .command('edit <issue-key>')
+  .summary('Edit an issue')
   .description('Edit fields on an existing Jira issue.')
-  .option('-o, --org <name>', 'Organization name override')
+  .addOption(orgOption())
   .option(
     '--attach <files...>',
     'Upload files and embed them at the end of the new description (images as thumbnails)'
@@ -1453,10 +1694,11 @@ addImageOptions(
   )
   .option('--sprint <id>', 'Sprint field: a sprint id, "active" (board\'s active sprint), or "none" to clear')
   .option('--board <name>', 'Board name to disambiguate --sprint active (when the project has several scrum boards)')
-  .option('--dry-run', 'Show what would change without calling Jira')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(keepAttachmentsOption())
+  .addOption(dryRunOption({ description: 'Show what would change without changing Jira' }))
+  .addOption(jsonOption())
 )
-  .action(async (issueKey: string, opts: { org?: string; summary?: string; description?: string; descriptionFile?: string; wiki?: boolean; assignee?: string; unassign?: boolean; labels?: string; priority?: string; parent?: string; due?: string; components?: string[]; fixVersions?: string[]; affectsVersions?: string[]; field?: string[]; sprint?: string; board?: string; attach?: string[]; attachImages?: string[]; attachMedia?: string[]; imageLayout?: string; imageWidth?: string; dryRun?: boolean; json?: boolean }) => {
+  .action(async (issueKey: string, opts: { org?: string; summary?: string; description?: string; descriptionFile?: string; wiki?: boolean; assignee?: string; unassign?: boolean; labels?: string; priority?: string; parent?: string; due?: string; components?: string[]; fixVersions?: string[]; affectsVersions?: string[]; field?: string[]; sprint?: string; board?: string; attach?: string[]; attachImages?: string[]; attachMedia?: string[]; imageLayout?: string; imageWidth?: string; keepAttachments?: boolean; dryRun?: boolean; json?: boolean }) => {
     try {
       const { wiki, ...rest } = opts;
       await runEdit({ issueKey, ...rest, noWiki: wiki === false });
@@ -1493,15 +1735,24 @@ Examples:
 --attach / --attach-images only rewrite the description when --description/--description-file
 is also given; otherwise the files are uploaded and the description is left alone. With only
 attachment flags, the files are uploaded and no field is changed.
+
+Replacing the description (--description/--description-file) deletes attachments that were
+embedded in the old description when nothing on the issue (new description, any comment)
+still embeds them; attachments never embedded in the description are not touched.
+--keep-attachments skips this cleanup. --dry-run lists the candidates as attachmentsToCheck
+(deleted unless the new description still embeds them) plus the ones kept because a comment
+embeds them. If the update fails, files uploaded by this run are deleted again. JSON output
+reports deletedAttachments, keptAttachments and cleanupErrors.
 `
   );
 
 program
   .command('assign <issue-key> <assignee>')
+  .summary('Assign an issue')
   .description('Assign an issue. Use "me" for the current user, "none" to unassign.')
-  .option('-o, --org <name>', 'Organization name override')
-  .option('--dry-run', 'Show what would change without calling Jira')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(orgOption())
+  .addOption(dryRunOption({ description: 'Show what would change without calling Jira' }))
+  .addOption(jsonOption())
   .action(async (issueKey: string, assignee: string, opts: { org?: string; dryRun?: boolean; json?: boolean }) => {
     try { await runAssign({ issueKey, assignee, ...opts }); } catch (err) { exitOnError(err); }
   })
@@ -1521,11 +1772,12 @@ Examples:
 
 program
   .command('link <inward-key> <type> <outward-key>')
+  .summary('Link two issues')
   .description('Create an issue link (e.g. `link FOO-1 "blocks" FOO-2`).')
   .option('-c, --comment <text>', 'Add a comment when linking')
-  .option('-o, --org <name>', 'Organization name override')
-  .option('--dry-run', 'Show what would be created without calling Jira')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(orgOption())
+  .addOption(dryRunOption({ description: 'Show what would be created without calling Jira' }))
+  .addOption(jsonOption())
   .action(async (inwardKey: string, type: string, outwardKey: string, opts: { comment?: string; org?: string; dryRun?: boolean; json?: boolean }) => {
     try { await runLink({ inwardKey, type, outwardKey, ...opts }); } catch (err) { exitOnError(err); }
   })
@@ -1545,11 +1797,12 @@ Examples:
 
 program
   .command('link:rm [issue-key] [link-id]')
+  .summary('Remove an issue link')
   .description('Remove an issue link by ID, or by issue key + --to target.')
-  .option('-o, --org <name>', 'Organization name (auto-resolved from the issue/project key if unique)')
+  .addOption(orgOption({ description: 'Organization name (auto-resolved from the issue/project key if unique)' }))
   .option('--to <key>', 'Remove the link between <issue-key> and this issue key')
-  .option('--dry-run', 'Show what would be deleted without calling Jira')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(dryRunOption({ description: 'Show what would be deleted without calling Jira' }))
+  .addOption(jsonOption())
   .action(async (issueKey: string | undefined, linkId: string | undefined, opts: { org?: string; to?: string; dryRun?: boolean; json?: boolean }) => {
     try {
       const target = issueKey ?? linkId;
@@ -1572,10 +1825,11 @@ Examples:
 
 program
   .command('attach <issue-key> [files...]')
+  .summary('Upload attachments')
   .description('Upload one or more file attachments to an issue. At least one file is required.')
-  .option('-o, --org <name>', 'Organization name override')
-  .option('--dry-run', 'Show what would be uploaded without calling Jira')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(orgOption())
+  .addOption(dryRunOption({ description: 'Show what would be uploaded without calling Jira' }))
+  .addOption(jsonOption())
   .action(async (issueKey: string, files: string[], opts: { org?: string; dryRun?: boolean; json?: boolean }) => {
     try {
       if (!files || files.length === 0) throw new Error('At least one file is required.');
@@ -1597,10 +1851,11 @@ Examples:
 
 program
   .command('attach:rm [target] [filename]')
+  .summary('Delete an attachment')
   .description('Delete an attachment by ID, or by issue key + filename.')
-  .option('-o, --org <name>', 'Organization name (auto-resolved from the issue/project key if unique)')
-  .option('--dry-run', 'Show what would be deleted without calling Jira')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(orgOption({ description: 'Organization name (auto-resolved from the issue/project key if unique)' }))
+  .addOption(dryRunOption({ description: 'Show what would be deleted without calling Jira' }))
+  .addOption(jsonOption())
   .action(async (target: string | undefined, filename: string | undefined, opts: { org?: string; dryRun?: boolean; json?: boolean }) => {
     try { await runAttachRemove({ target, filename, org: opts.org, dryRun: opts.dryRun, json: opts.json }); } catch (err) { exitOnError(err); }
   })
@@ -1620,12 +1875,14 @@ Examples:
 
 program
   .command('watchers <issue-key>')
+  .summary('List or change watchers')
   .description('List, add, or remove watchers on an issue.')
-  .option('-o, --org <name>', 'Organization name override')
+  .addOption(orgOption())
   .option('--add <user>', 'Add watcher: an accountId, email, display name, or "me"')
   .option('--rm <user>', 'Remove watcher: an accountId, email, display name, or "me"')
-  .option('--dry-run', 'Show what would change without calling Jira')
-  .option('--json', 'Output JSON instead of human-readable')
+  .addOption(dryRunOption({ description: 'Show what would change without calling Jira' }))
+  .addOption(jsonOption())
+  .addOption(pickOption())
   .action(async (issueKey: string, opts: { org?: string; add?: string; rm?: string; dryRun?: boolean; json?: boolean }) => {
     try { await runWatchers({ issueKey, ...opts }); } catch (err) { exitOnError(err); }
   })
@@ -1644,7 +1901,13 @@ Examples:
 `
   );
 
+  program.configureHelp({ subcommandTerm: commandNames });
+
   return program;
+}
+
+function commandNames(cmd: Command): string {
+  return [cmd.name(), ...cmd.aliases()].join('|');
 }
 
 function isRunAsEntry(): boolean {

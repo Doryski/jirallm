@@ -5,7 +5,9 @@ import {
   findSafeSplitIndex,
   isInsideCodeFence,
   startsWithBlockElement,
+  stripLeadingBlankLines,
 } from './chunkMarkdown.js';
+import { mediaMarker } from './adfMedia.js';
 
 describe('isInsideCodeFence', () => {
   it('returns false outside fences', () => {
@@ -199,5 +201,26 @@ describe('splitIntoChunks', () => {
       const fenceCount = (chunk.match(/^```/gm) || []).length;
       expect(fenceCount % 2).toBe(0);
     }
+  });
+
+  it('keeps the indentation of a nested item that starts a continued chunk', () => {
+    const body = '- parent item here\n  - child one\n  - child two';
+    const chunks = splitIntoChunks(body, 40);
+    expect(chunks).toEqual(['- parent item here\n  - child one', '  - child two']);
+  });
+
+  it('never splits a media marker from its file reference', () => {
+    const marker = mediaMarker(0);
+    const body = `intro text paragraph here.\n\n${marker}\n\n[^shot.png]\n\nclosing paragraph text.`;
+    const chunks = splitIntoChunks(body, 50);
+    const withMarker = chunks.find((chunk) => chunk.includes(marker));
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(withMarker).toContain('[^shot.png]');
+  });
+});
+
+describe('stripLeadingBlankLines', () => {
+  it('removes blank lines but keeps the first line indentation', () => {
+    expect(stripLeadingBlankLines('\n  \n    - nested')).toBe('    - nested');
   });
 });

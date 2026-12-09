@@ -1,5 +1,6 @@
 import { loadProfile } from '../../lib/config.js';
 import { JiraClient } from '../../lib/jiraClient.js';
+import { issueUrl } from '../../lib/browseUrl.js';
 import { parseIssueKeyArgs } from '../issueKey.js';
 import { resolveOrg } from '../resolveOrg.js';
 import { resolveAccountId } from '../resolveUser.js';
@@ -24,7 +25,12 @@ export async function runAssign(opts: AssignOptions): Promise<void> {
     allowUnassign: true,
   });
   const label = displayName ?? accountId ?? 'nobody';
-  const results = parsed.keys.map((issueKey) => ({ issueKey, accountId, displayName }));
+  const results = parsed.keys.map((issueKey) => ({
+    issueKey,
+    accountId,
+    displayName,
+    url: issueUrl(profile.config.baseUrl, issueKey),
+  }));
 
   if (opts.dryRun) {
     if (shouldOutputJson(opts)) {
@@ -45,7 +51,8 @@ export async function runAssign(opts: AssignOptions): Promise<void> {
     printJson({ results });
     return;
   }
-  for (const issueKey of parsed.keys) {
-    console.log(`✓ ${issueKey} assigned to ${label}`);
+  for (const result of results) {
+    console.log(`✓ ${result.issueKey} assigned to ${label}`);
+    console.log(`  ${result.url}`);
   }
 }

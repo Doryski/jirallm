@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   applyMediaSingle,
   buildMediaEmbedBlock,
+  collectMediaBlocks,
   containsMarkers,
+  isMediaMarkerLine,
   mediaMarker,
   isImageFile,
   mediaKind,
@@ -10,7 +12,9 @@ import {
   parseMediaSpec,
   parseImageWidth,
   placeMediaMarkers,
+  preservedNodes,
   rewriteAdfMedia,
+  selectPreservedBlocks,
   type AdfDocument,
   type AdfNode,
   type EmbeddedMedia,
@@ -63,6 +67,49 @@ describe('parseMediaSpec', () => {
   it('ignores an empty caption', () => {
     expect(parseMediaSpec('shot.png:""')).toEqual({ path: 'shot.png' });
   });
+
+  const filesOnly = (...files: string[]) => (path: string) => files.includes(path);
+
+  it('splits an unquoted caption at the first colon when the prefix is a file', () => {
+    expect(parseMediaSpec('shot.png:Krok 2: wynik', filesOnly('shot.png'))).toEqual({
+      path: 'shot.png',
+      caption: 'Krok 2: wynik',
+    });
+  });
+
+  it('keeps the whole token as the path when it is itself an existing file', () => {
+    const isFile = filesOnly('dir:x/shot.png', 'dir');
+    expect(parseMediaSpec('dir:x/shot.png', isFile)).toEqual({ path: 'dir:x/shot.png' });
+  });
+
+  it('keeps a colon path whole when the prefix is not a file', () => {
+    expect(parseMediaSpec('C:/tmp/shot.png', filesOnly())).toEqual({ path: 'C:/tmp/shot.png' });
+  });
+
+  it('drops an empty unquoted caption', () => {
+    expect(parseMediaSpec('shot.png:', filesOnly('shot.png'))).toEqual({ path: 'shot.png' });
+  });
+
+  it('parses the quoted form without consulting the file check', () => {
+    const isFile = () => {
+      throw new Error('should not be called');
+    };
+    expect(parseMediaSpec('shot.png:"Nowe pole"', isFile)).toEqual({
+      path: 'shot.png',
+      caption: 'Nowe pole',
+    });
+  });
+
+  it('leaves a bare path untouched', () => {
+    expect(parseMediaSpec('shot.png', filesOnly())).toEqual({ path: 'shot.png' });
+  });
+});
+
+describe('isMediaMarkerLine', () => {
+  it('matches a marker line produced by mediaMarker', () => {
+    expect(isMediaMarkerLine(`  ${mediaMarker(12)} `)).toBe(true);
+    expect(isMediaMarkerLine(`text ${mediaMarker(1)}`)).toBe(false);
+  });
 });
 
 describe('parseImageLayout / parseImageWidth', () => {
@@ -108,7 +155,9 @@ describe('rewriteAdfMedia', () => {
       {
         type: 'mediaSingle',
         attrs: { layout: 'align-start', width: 50 },
-        content: [{ type: 'media', attrs: { type: 'file', id: 'uuid-1', collection: '' } }],
+        content: [
+          { type: 'media', attrs: { type: 'file', id: 'uuid-1', collection: '', alt: 'shot.png' } },
+        ],
       },
     ]);
   });
@@ -124,6 +173,7 @@ describe('rewriteAdfMedia', () => {
       type: 'file',
       id: 'uuid-1',
       collection: '',
+      alt: 'shot.png',
       width: 3456,
       height: 2080,
     });
@@ -248,6 +298,141 @@ describe('applyMediaSingle', () => {
 
     expect(warnings[0]).toMatch(/did not return an ADF document/);
   });
+
+  it('appends preserved nodes and PUTs even when there is no new media', async () => {
+    const kept = keptSingle('uuid-old', 'old.png');
+    const written: AdfDocument[] = [];
+    const text: AdfNode = { type: 'paragraph', content: [{ type: 'text', text: 'new text' }] };
+    const warnings = await applyMediaSingle(
+      {
+        get: async () => doc(text),
+        put: async (d) => {
+          written.push(d);
+        },
+      },
+      [],
+      LAYOUT,
+      [kept]
+    );
+
+    expect(warnings).toEqual([]);
+    expect(written).toHaveLength(1);
+    expect(written[0].content).toEqual([text, kept]);
+    expect(written[0].content[1]).toBe(kept);
+  });
+
+  it('appends preserved nodes after the rewritten new media', async () => {
+    const kept = keptSingle('uuid-old', 'old.png');
+    const written: AdfDocument[] = [];
+    await applyMediaSingle(
+      {
+        get: async () => doc(markerParagraph(), mediaGroup('uuid-1')),
+        put: async (d) => {
+          written.push(d);
+        },
+      },
+      [image()],
+      LAYOUT,
+      [kept]
+    );
+
+    expect(written[0].content.map((n) => n.content?.[0].attrs?.id)).toEqual(['uuid-1', 'uuid-old']);
+  });
+});
+
+function keptSingle(id: string, alt?: string, attrs = { layout: 'center', width: 80 }): AdfNode {
+  return {
+    type: 'mediaSingle',
+    attrs,
+    content: [{ type: 'media', attrs: { type: 'file', id, collection: '', ...(alt ? { alt } : {}) } }],
+  };
+}
+
+function captionParagraph(text: string): AdfNode {
+  return { type: 'paragraph', content: [{ type: 'text', text, marks: [{ type: 'em' }] }] };
+}
+
+describe('collectMediaBlocks', () => {
+  it('pairs a media block with the em-only paragraph right after it as its caption', () => {
+    const single = keptSingle('a', 'a.png');
+    const caption = captionParagraph('Before the fix');
+    const blocks = collectMediaBlocks(doc(single, caption));
+
+    expect(blocks).toEqual([{ nodes: [single, caption], filenames: ['a.png'], caption: 'Before the fix' }]);
+  });
+
+  it('collects a block without a caption and without alt', () => {
+    const group = mediaGroup('b');
+    const plain: AdfNode = { type: 'paragraph', content: [{ type: 'text', text: 'regular' }] };
+    const blocks = collectMediaBlocks(doc(group, plain));
+
+    expect(blocks).toEqual([{ nodes: [group], filenames: [] }]);
+  });
+
+  it('does not treat a mixed paragraph as a caption', () => {
+    const mixed: AdfNode = {
+      type: 'paragraph',
+      content: [
+        { type: 'text', text: 'note ', marks: [{ type: 'em' }] },
+        { type: 'text', text: 'plain' },
+      ],
+    };
+    expect(collectMediaBlocks(doc(keptSingle('a', 'a.png'), mixed))[0].caption).toBeUndefined();
+  });
+
+  it('ignores non-media nodes and keeps document order', () => {
+    const blocks = collectMediaBlocks(
+      doc(
+        { type: 'paragraph', content: [{ type: 'text', text: 'intro' }] },
+        keptSingle('a', 'a.png'),
+        keptSingle('b', 'b.png')
+      )
+    );
+    expect(blocks.map((b) => b.filenames)).toEqual([['a.png'], ['b.png']]);
+  });
+});
+
+describe('selectPreservedBlocks', () => {
+  const blocks = collectMediaBlocks(
+    doc(
+      keptSingle('a', 'a.png'),
+      captionParagraph('First'),
+      keptSingle('b', 'b.png'),
+      keptSingle('c'),
+      captionParagraph('Third')
+    )
+  );
+
+  it('keeps every block when nothing is re-specified, in original order', () => {
+    const kept = selectPreservedBlocks(blocks, { filenames: [], captions: [] });
+    expect(preservedNodes(kept).map((n) => n.type)).toEqual([
+      'mediaSingle',
+      'paragraph',
+      'mediaSingle',
+      'mediaSingle',
+      'paragraph',
+    ]);
+  });
+
+  it('drops a block whose alt matches a new spec basename', () => {
+    const kept = selectPreservedBlocks(blocks, { filenames: ['/tmp/shots/b.png'], captions: [] });
+    expect(kept.map((b) => b.nodes[0].content?.[0].attrs?.id)).toEqual(['a', 'c']);
+  });
+
+  it('matches file names case-sensitively', () => {
+    const kept = selectPreservedBlocks(blocks, { filenames: ['B.png'], captions: [] });
+    expect(kept).toHaveLength(3);
+  });
+
+  it('drops a block whose caption matches a new spec caption', () => {
+    const kept = selectPreservedBlocks(blocks, { filenames: [], captions: ['Third'] });
+    expect(kept.map((b) => b.nodes[0].content?.[0].attrs?.id)).toEqual(['a', 'b']);
+  });
+
+  it('copies kept nodes verbatim, layout and width intact', () => {
+    const kept = preservedNodes(selectPreservedBlocks(blocks, { filenames: [], captions: [] }));
+    expect(kept[0].attrs).toEqual({ layout: 'center', width: 80 });
+  });
 });
 
 describe('video and non-media kinds', () => {
@@ -267,7 +452,14 @@ describe('video and non-media kinds', () => {
       content: [
         {
           type: 'media',
-          attrs: { type: 'file', id: 'uuid-v', collection: '', width: 1280, height: 720 },
+          attrs: {
+            type: 'file',
+            id: 'uuid-v',
+            collection: '',
+            alt: 'demo.webm',
+            width: 1280,
+            height: 720,
+          },
         },
       ],
     });
@@ -280,7 +472,9 @@ describe('video and non-media kinds', () => {
     expect(result.doc.content).toEqual([
       {
         type: 'mediaGroup',
-        content: [{ type: 'media', attrs: { type: 'file', id: 'uuid-f', collection: '' } }],
+        content: [
+          { type: 'media', attrs: { type: 'file', id: 'uuid-f', collection: '', alt: 'app.log' } },
+        ],
       },
     ]);
   });

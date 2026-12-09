@@ -6,6 +6,97 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `transition <KEY> [status]` takes the status as a positional (`--to` still works; giving both with
+  different values is an error). Matching is case- and accent-insensitive: exact target-status name,
+  exact transition name, then a unique whole-word partial match of either (3+ characters), so
+  `testing` resolves to `QA Testing` while `valid` never matches `Invalid`. A partial match never
+  picks a negated status (`Done` never resolves to `Not Done`), and transitions leading to the same
+  status count as one. An ambiguous or unknown status fails with the candidates and a did-you-mean.
+- `--pick <paths>` on the read commands (`fetch`, `search`, `comment:ls`, `worklog:ls`,
+  `project:meta`, the metadata lists, `users`, `me`, `boards`, `sprints`, `board:issues`,
+  `watchers`, `transition` and `orgs`): `a,b.c,items[].key,items[0].key` prints only those paths.
+  One path that resolves to a string prints it raw, several paths print an object keyed by path, a
+  missing path or out-of-range index is `null`. It implies JSON and replaces the `| jq` examples in
+  the help and README.
+- `--json` is accepted on every leaf command. `auth list` and `comment:rm` print JSON; on `export`,
+  `init`, `auth set`/`rm`/`status`, `orgs rm`, `orgs project rm` and `setup` it only formats errors
+  as JSON, and their help says so.
+- `search -P <project>` scopes the JQL to `project = KEY AND (<jql>)` and picks the org; without
+  `-o`, `search` resolves the org from `-P`, the project keys in the JQL, then the only configured
+  org.
+- `project:meta <KEY> [-t <type>]`: issue types, components, versions, statuses, the sprint field
+  and (with `-t`) the required create fields in one call.
+- `--raw` on `issuetypes`, `components`, `versions`, `linktypes`, `projects` and `fields` returns
+  the raw Jira objects.
+- `worklog:ls` (`--mine`), `worklog:edit` (duration, `--started`, `-d`) and `worklog:rm`
+  (`--yes`, `--dry-run`).
+- A browser `url` in the output of `create`, `edit`, `assign`, `link`, `transition`, `comment`,
+  `comment:edit`, `worklog` and `fetch` (`attach` adds `issueUrl`; worklog entries carry their own
+  `url`), so callers no longer build URLs by hand.
+- `comment:edit --drop-media` removes the media embedded in the comment.
+- `--keep-attachments` on `comment:edit`, `comment:rm` and `edit` skips the orphaned-attachment
+  cleanup. Their JSON output gains `deletedAttachments`, `keptAttachments` (`id`, `filename`,
+  `reason`) and, when a deletion fails, `cleanupErrors`; `--dry-run` reports `attachmentsToDelete`
+  (`comment:rm`, exact) or `attachmentsToCheck` (`comment:edit`, `edit`) plus `keptAttachments`.
+- `fetch --fields "+<display name>"` and `--fields "+customfield_N"` resolve custom fields that are
+  not in the org config, from the instance's field catalog.
+- A media spec can be written as the unquoted `path:caption` the shell actually passes.
+- Nested and mixed markdown lists render as nested wiki lists, and chunking keeps their indentation.
+
+### Changed
+
+- **Breaking:** `issuetypes`, `components`, `versions`, `linktypes`, `projects` and `fields` print
+  slim JSON by default. Pass `--raw` for the previous raw Jira objects. `projects` keeps its
+  pagination envelope.
+- **Breaking:** `doctor`, `upgrade` and `worklog` emit JSON when stdout is not a TTY, like the other
+  commands, instead of only with `--json`.
+- **Breaking:** the JSON `to` of `transition` is the matched status; the text you passed is in
+  `requested`.
+- **Breaking (library API):** `markdownToWiki` renders indented and nested lists as nested wiki
+  lists instead of flattening them, and `splitIntoChunks` keeps indentation and never splits a media
+  marker from its file.
+- `comment:edit` keeps media already embedded in the comment (layout and width included) unless a
+  new spec replaces it or `--drop-media` is passed.
+- **Behaviour change:** jirallm no longer leaves orphaned attachments. Attachments embedded in a
+  comment body that `comment:edit` replaces or drops, in a comment that `comment:rm` deletes, or in a
+  description that `edit --description`/`--description-file` replaces are deleted once nothing on the
+  issue (description or any comment) still embeds them. Attachments never embedded in the changed
+  content are not touched. Previously the old file stayed on the issue, so re-attaching `red.png`
+  piled up copies.
+- When `comment`, `comment:edit`, `create` or `edit` uploads files and then fails to save the content
+  that embeds them (including a later upload failing), the files uploaded by that run are deleted
+  again and the original error is rethrown; a failed rollback is reported on stderr.
+- `-o` is optional on `projects`, `sprints`, `linktypes`, `me` and `board:issues`: the org falls back
+  to the only configured org.
+- Bare `jirallm orgs` lists the orgs and exits 0, the same as `orgs list`.
+- `jirallm comment:add` and other unknown commands fail with `Unknown command "comment:add". Did you
+  mean "comment"?` instead of `Invalid issue key`; real issue keys, lowercase ones included, still
+  export.
+- Root `--help` lists the commands first, keeps export-only options in `export --help`, and fits in
+  about 3 KB.
+- ADF textarea custom fields are shown as Markdown in `search` and `fetch` output.
+
+### Fixed
+
+- `link:rm <link-id> -o <org>` failed with "No project specified" when the org had several projects;
+  removing by id needs only the org (and falls back to the only configured org).
+- `comment:rm --json --yes` printed plain text; it now prints `{issueKey, id, deleted}` only.
+- `fetch`, `comment:ls` and exports flattened nested Jira lists into one level of Markdown; nested and
+  mixed lists now keep their indentation.
+- `issuetypes`, `components`, `versions`, `boards`, `fields` and `users` without a project failed
+  with `Project "" not found`; they now resolve the org (and the project when the org has one).
+- `--sprint` on a site without a Sprint field reports that, and reports separately when the field
+  catalog could not be read; `--sprint none` is then a no-op with a warning, and an `edit` with
+  nothing else to change skips the update and reports `updated: false`.
+- Attachment paths are checked before any upload or issue creation, so a missing file no longer
+  leaves a half-created issue or orphan uploads.
+- A `--attach-images` spec written as `path:caption` without quotes is accepted.
+- Re-uploading a file whose name already exists on the issue no longer leaves the new upload
+  unreferenced: identical content is reused, different content is uploaded under a unique name
+  (`comment`, `comment:edit`, `edit`, `create`; JSON adds `reusedAttachments` and `renamedUploads`).
+
 ## [0.16.0] - 2026-11-12
 
 ### Removed

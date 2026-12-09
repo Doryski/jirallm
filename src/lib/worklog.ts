@@ -75,7 +75,7 @@ export function parseDuration(input: string | number): number {
   throw new Error(`Unrecognized duration format: "${trimmed}". Use seconds, "1h 30m", or "PT1H30M".`);
 }
 
-function parseDate(input: string, fieldName: string): Date {
+export function parseDate(input: string, fieldName: string): Date {
   const d = new Date(input);
   if (isNaN(d.getTime())) {
     throw new Error(`Invalid ${fieldName}: "${input}" (must be ISO 8601)`);

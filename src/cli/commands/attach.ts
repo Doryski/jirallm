@@ -1,6 +1,7 @@
 import { stat } from 'fs/promises';
 import { loadOrgProfile, loadProfile } from '../../lib/config.js';
 import { JiraClient, type UploadedAttachment } from '../../lib/jiraClient.js';
+import { issueUrl } from '../../lib/browseUrl.js';
 import { isIssueKey, isNumericId, parseIssueKey } from '../issueKey.js';
 import { resolveOrg } from '../resolveOrg.js';
 import { printJson, shouldOutputJson } from '../jsonOutput.js';
@@ -50,14 +51,16 @@ export async function runAttach(opts: AttachOptions): Promise<void> {
     for (const a of result) uploaded.push(a);
   }
 
+  const url = issueUrl(profile.config.baseUrl, parsed.key);
   if (shouldOutputJson(opts)) {
-    printJson({ issueKey: parsed.key, attachments: uploaded });
+    printJson({ issueKey: parsed.key, issueUrl: url, attachments: uploaded });
     return;
   }
   console.log(`✓ Uploaded ${uploaded.length} attachment(s) to ${parsed.key}:`);
   for (const a of uploaded) {
     console.log(`  [${a.id}] ${a.filename} (${a.size}b)`);
   }
+  console.log(`  ${url}`);
 }
 
 export type AttachRemoveOptions = {
@@ -128,7 +131,7 @@ async function removeByKeyAndFilename(
 ): Promise<void> {
   const parsed = parseIssueKey(target);
   const org = resolveOrg(parsed.org, opts.org, parsed.projectKey);
-  const profile = await loadOrgProfile({ org });
+  const profile = await loadProfile({ org, project: parsed.projectKey });
   const client = new JiraClient(profile.config, profile.apiToken);
   const resolved = await resolveAttachmentIdByFilename(client, parsed.key, filename);
 
@@ -166,7 +169,7 @@ async function removeById(
 async function requireFilenameForKey(target: string, opts: AttachRemoveOptions): Promise<never> {
   const parsed = parseIssueKey(target);
   const org = resolveOrg(parsed.org, opts.org, parsed.projectKey);
-  const profile = await loadOrgProfile({ org });
+  const profile = await loadProfile({ org, project: parsed.projectKey });
   const client = new JiraClient(profile.config, profile.apiToken);
   const details = await client.fetchIssueDetails(parsed.key, {
     includeComments: false,

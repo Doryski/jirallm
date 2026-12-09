@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const loadProfileMock = vi.fn();
 const findOrgsByProjectKeyMock = vi.fn();
+const listOrgsMock = vi.fn();
 vi.mock('../../lib/config.js', () => ({
   loadProfile: (...args: unknown[]) => loadProfileMock(...args),
   findOrgsByProjectKey: (...args: unknown[]) => findOrgsByProjectKeyMock(...args),
+  listOrgs: (...args: unknown[]) => listOrgsMock(...args),
 }));
 
 const defaultProfile = {
@@ -37,6 +39,8 @@ beforeEach(() => {
   loadProfileMock.mockReset();
   findOrgsByProjectKeyMock.mockReset();
   findOrgsByProjectKeyMock.mockReturnValue([]);
+  listOrgsMock.mockReset();
+  listOrgsMock.mockReturnValue(['acme', 'other']);
   loadProfileMock.mockResolvedValue(defaultProfile);
   process.exitCode = originalExitCode;
 });
@@ -153,18 +157,25 @@ describe('runBoards', () => {
     expect(listBoardsMock.mock.calls[0][0].projectKey).toBe('CN');
   });
 
-  it('errors asking for --org when neither --org nor a resolvable --project is present', async () => {
-    findOrgsByProjectKeyMock.mockReturnValue([]);
+  it('falls back to the only configured org when neither --org nor --project is given', async () => {
+    listOrgsMock.mockReturnValue(['acme']);
+    listBoardsMock.mockResolvedValue({ values: [], startAt: 0, maxResults: 50, isLast: true });
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
-    await expect(runBoards({})).rejects.toThrow('Pass --org.');
+    await runBoards({});
+    expect(findOrgsByProjectKeyMock).not.toHaveBeenCalled();
+    expect(loadProfileMock).toHaveBeenCalledWith({ org: 'acme', project: undefined });
+  });
+
+  it('errors listing the orgs when several are configured and nothing resolves one', async () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await expect(runBoards({})).rejects.toThrow(/several orgs.*acme, other.*Pass --org/);
     expect(loadProfileMock).not.toHaveBeenCalled();
   });
 
   it('emits a JSON error asking for --org when org cannot be resolved with --json', async () => {
-    findOrgsByProjectKeyMock.mockReturnValue([]);
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     await runBoards({ json: true });
-    expect(JSON.parse(writes.join('')).error).toContain('Pass --org.');
+    expect(JSON.parse(writes.join('')).error).toContain('Pass --org');
     expect(listBoardsMock).not.toHaveBeenCalled();
     expect(process.exitCode).toBe(1);
   });

@@ -1,9 +1,10 @@
-import { loadProfile } from '../../lib/config.js';
+import { loadOrgProfile, loadProfile } from '../../lib/config.js';
 import {
   JiraClient,
   type IssueLinkSummary,
   type JiraIssueLinkType,
 } from '../../lib/jiraClient.js';
+import { issueUrl } from '../../lib/browseUrl.js';
 import { isIssueKey, parseIssueKey, parseNumericId } from '../issueKey.js';
 import { resolveOrg } from '../resolveOrg.js';
 import { printJson, shouldOutputJson } from '../jsonOutput.js';
@@ -53,6 +54,10 @@ export async function runLink(opts: LinkOptions): Promise<void> {
 
   const inward = resolved.swap ? outwardParsed.key : inwardParsed.key;
   const outward = resolved.swap ? inwardParsed.key : outwardParsed.key;
+  const urls = {
+    inwardUrl: issueUrl(profile.config.baseUrl, inward),
+    outwardUrl: issueUrl(profile.config.baseUrl, outward),
+  };
 
   if (opts.dryRun) {
     const payload = {
@@ -60,6 +65,7 @@ export async function runLink(opts: LinkOptions): Promise<void> {
       type: resolved.name,
       inwardIssue: inward,
       outwardIssue: outward,
+      ...urls,
       comment: opts.comment,
     };
     if (shouldOutputJson(opts)) printJson(payload);
@@ -70,10 +76,12 @@ export async function runLink(opts: LinkOptions): Promise<void> {
   await client.linkIssues(inward, outward, resolved.name, opts.comment);
 
   if (shouldOutputJson(opts)) {
-    printJson({ inwardIssue: inward, outwardIssue: outward, type: resolved.name });
+    printJson({ inwardIssue: inward, outwardIssue: outward, type: resolved.name, ...urls });
     return;
   }
   console.log(`✓ Linked ${inward} -[${resolved.name}]-> ${outward}`);
+  console.log(`  ${urls.inwardUrl}`);
+  console.log(`  ${urls.outwardUrl}`);
 }
 
 export type LinkRemoveOptions = {
@@ -93,8 +101,8 @@ async function removeByLinkId(opts: LinkRemoveOptions): Promise<void> {
     else console.log(`Dry run — would remove link ${opts.linkId}`);
     return;
   }
-  if (!opts.org) throw new Error('Pass --org (-o) to remove a link by id.');
-  const profile = await loadProfile({ org: opts.org });
+  const org = resolveOrg(undefined, opts.org);
+  const profile = await loadOrgProfile({ org });
   const client = new JiraClient(profile.config, profile.apiToken);
   await client.removeIssueLink(opts.linkId);
   if (shouldOutputJson(opts)) {

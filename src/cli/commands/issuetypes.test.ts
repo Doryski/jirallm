@@ -11,6 +11,7 @@ vi.mock('../../lib/config.js', async () => {
     ...actual,
     loadOrgProfile: loadOrgProfileMock,
     findOrgsByProjectKey: findOrgsByProjectKeyMock,
+    listOrgs: () => ['acme', 'other'],
   };
 });
 
@@ -101,11 +102,28 @@ describe('runIssueTypes', () => {
     expect(out).toContain('Sub-task (subtask)');
   });
 
-  it('emits raw array as JSON', async () => {
-    const types = [{ id: '1', name: 'Task', subtask: false }];
-    listIssueTypesMock.mockResolvedValue(types);
+  const rawTypes = [
+    { id: '1', name: 'Task', subtask: false, iconUrl: 'https://x/i.png', description: 'A task', hierarchyLevel: 0 },
+  ];
+
+  it('emits slim issue types as JSON by default', async () => {
+    listIssueTypesMock.mockResolvedValue(rawTypes);
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     await runIssueTypes({ org: 'acme', json: true });
-    expect(JSON.parse(writes.join(''))).toEqual(types);
+    expect(JSON.parse(writes.join(''))).toEqual([{ id: '1', name: 'Task', subtask: false }]);
+  });
+
+  it('emits the raw Jira objects with --raw', async () => {
+    listIssueTypesMock.mockResolvedValue(rawTypes);
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runIssueTypes({ org: 'acme', json: true, raw: true });
+    expect(JSON.parse(writes.join(''))).toEqual(rawTypes);
+  });
+
+  it('applies --pick to the slim output', async () => {
+    listIssueTypesMock.mockResolvedValue(rawTypes);
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runIssueTypes({ org: 'acme', pick: '[].name' });
+    expect(JSON.parse(writes.join(''))).toEqual(['Task']);
   });
 });

@@ -6,9 +6,11 @@ import type { CustomFieldDefs } from './exportFields.js';
 import { COMMON_EPIC_FIELDS, PROJECTABLE_FIELDS, projectIssueFields } from './fieldProjection.js';
 import type { AdfDocument } from './adfMedia.js';
 import { convertADFToMarkdown } from './adfToMarkdown.js';
+import { sha256Of, type IssueAttachment } from './attachmentReuse.js';
 import { assertSecureBaseUrl, isSameOrigin } from './baseUrl.js';
 import type { JiraADFDocument } from './adfToMarkdown.js';
 import { markdownToWiki } from './markdownToWiki.js';
+import { matchTransition } from './transitionMatch.js';
 
 export type { JiraADFDocument, JiraADFContent } from './adfToMarkdown.js';
 
@@ -242,6 +244,11 @@ export type UploadedAttachment = {
   content?: string;
   thumbnail?: string;
   author?: { accountId?: string; displayName?: string; emailAddress?: string };
+};
+
+export type IssueAttachmentReferences = {
+  attachments: Array<{ id: string; filename: string }>;
+  renderedDescription?: string;
 };
 
 export type JiraIssueLink = {
@@ -701,6 +708,10 @@ export const requestWithRedirectPolicy = async (
 };
 
 const EPIC_LINK_CUSTOM_SCHEMA = 'com.pyxis.greenhopper.jira:gh-epic-link' as const;
+const SPRINT_CUSTOM_SCHEMA = 'com.pyxis.greenhopper.jira:gh-sprint' as const;
+
+export const isSprintFieldMeta = (field: { name?: string; schema?: { custom?: string } }) =>
+  field.schema?.custom === SPRINT_CUSTOM_SCHEMA || field.name?.toLowerCase() === 'sprint';
 
 const UNSAFE_PATH_SEGMENTS: ReadonlySet<string> = new Set(['', '.', '..']);
 
@@ -778,11 +789,7 @@ export class JiraClient {
     if (this.sprintFieldIdCache !== undefined) return this.sprintFieldIdCache ?? undefined;
     try {
       const fields = await this.listFields();
-      const match = fields.find(
-        (f) =>
-          f.schema?.custom === 'com.pyxis.greenhopper.jira:gh-sprint' ||
-          f.name?.toLowerCase() === 'sprint'
-      );
+      const match = fields.find(isSprintFieldMeta);
       this.sprintFieldIdCache = match?.id ?? null;
       return match?.id;
     } catch {
@@ -1060,8 +1067,40 @@ export class JiraClient {
     return allComments;
   }
 
-  async getComment(issueKey: string, commentId: string): Promise<JiraComment> {
-    return this.makeRequest<JiraComment>(apiPath`/issue/${issueKey}/comment/${commentId}`);
+  async getComment(
+    issueKey: string,
+    commentId: string,
+    opts: { rendered?: boolean } = {}
+  ): Promise<JiraComment> {
+    const path = apiPath`/issue/${issueKey}/comment/${commentId}`;
+    if (!opts.rendered) return this.makeRequest<JiraComment>(path);
+    return this.makeRequest<JiraComment>(withQuery(path, new URLSearchParams({ expand: 'renderedBody' })));
+  }
+
+  async fetchAttachmentReferences(issueKey: string): Promise<IssueAttachmentReferences> {
+    const params = new URLSearchParams({ fields: 'attachment,description', expand: 'renderedFields' });
+    const issue = await this.makeRequest<{
+      fields?: { attachment?: Array<{ id: string; filename: string }> };
+      renderedFields?: { description?: unknown };
+    }>(withQuery(apiPath`/issue/${issueKey}`, params));
+    const description = issue.renderedFields?.description;
+    return {
+      attachments: (issue.fields?.attachment ?? []).map(({ id, filename }) => ({ id: String(id), filename })),
+      renderedDescription: typeof description === 'string' ? description : undefined,
+    };
+  }
+
+  async fetchIssueAttachments(issueKey: string): Promise<IssueAttachment[]> {
+    const params = new URLSearchParams({ fields: 'attachment' });
+    const issue = await this.makeRequest<{
+      fields?: { attachment?: Array<{ id: string; filename: string; size?: number; content?: string }> };
+    }>(withQuery(apiPath`/issue/${issueKey}`, params));
+    return (issue.fields?.attachment ?? []).map(({ id, filename, size, content }) => ({
+      id: String(id),
+      filename,
+      size,
+      content,
+    }));
   }
 
   async fetchIssueWorklogs(issueKey: string): Promise<WorklogSummary[]> {
@@ -1520,16 +1559,7 @@ export class JiraClient {
     targetStatus: string
   ): Promise<{ id: string; name: string; toName: string }> {
     const transitions = await this.getIssueTransitions(issueKey);
-    const target = targetStatus.toLowerCase();
-    const match =
-      transitions.find((t) => t.to.name.toLowerCase() === target) ??
-      transitions.find((t) => t.name.toLowerCase() === target);
-    if (!match) {
-      const available = transitions.map((t) => `"${t.name}" → "${t.to.name}"`).join(', ');
-      throw new Error(
-        `No transition to "${targetStatus}" available on ${issueKey}. Available: ${available}`
-      );
-    }
+    const match = matchTransition(transitions, targetStatus, issueKey);
     return { id: match.id, name: match.name, toName: match.to.name };
   }
 
@@ -1537,9 +1567,9 @@ export class JiraClient {
     issueKey: string,
     targetStatus: string,
     opts: { dryRun?: boolean } = {}
-  ): Promise<Pick<JiraTransition, 'id' | 'name'>> {
+  ): Promise<{ id: string; name: string; toName: string }> {
     const match = await this.resolveTransition(issueKey, targetStatus);
-    if (opts.dryRun) return { id: match.id, name: match.name };
+    if (opts.dryRun) return match;
     const url = this.restUrl(apiPath`/issue/${issueKey}/transitions`);
     const response = await this.httpRequest(url, {
       method: 'POST',
@@ -1553,7 +1583,7 @@ export class JiraClient {
     if (!response.ok && response.status !== 204) {
       throw await JiraApiError.fromResponse(response, 'Jira transition failed');
     }
-    return { name: match.name, id: match.id };
+    return match;
   }
 
   async createIssue(input: {
@@ -1753,12 +1783,16 @@ export class JiraClient {
     }
   }
 
-  async uploadAttachment(issueKey: string, filePath: string): Promise<UploadedAttachment[]> {
+  async uploadAttachment(
+    issueKey: string,
+    filePath: string,
+    filename = basename(filePath)
+  ): Promise<UploadedAttachment[]> {
     await stat(filePath);
     const buf = await readFile(filePath);
     const form = new FormData();
     const arr = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-    form.append('file', new Blob([arr]), basename(filePath));
+    form.append('file', new Blob([arr]), filename);
 
     const url = this.restUrl(apiPath`/issue/${issueKey}/attachments`);
     const response = await this.httpRequest(url, {
@@ -1817,10 +1851,8 @@ export class JiraClient {
     );
   }
 
-  async downloadAttachment(attachmentUrl: string, outputPath: string): Promise<void> {
+  private async openAttachment(attachmentUrl: string): Promise<NodeJS.ReadableStream> {
     this.assertJiraOrigin(attachmentUrl);
-    await mkdir(dirname(outputPath), { recursive: true });
-
     const response = await this.httpRequest(attachmentUrl, {
       headers: { Authorization: this.authHeader },
     });
@@ -1840,8 +1872,17 @@ export class JiraClient {
       );
     }
     if (!response.body) throw new Error('Response body is null');
+    return response.body as unknown as NodeJS.ReadableStream;
+  }
 
-    const fileStream = createWriteStream(outputPath);
-    await pipeline(response.body as unknown as NodeJS.ReadableStream, fileStream);
+  async downloadAttachment(attachmentUrl: string, outputPath: string): Promise<void> {
+    this.assertJiraOrigin(attachmentUrl);
+    await mkdir(dirname(outputPath), { recursive: true });
+    const body = await this.openAttachment(attachmentUrl);
+    await pipeline(body, createWriteStream(outputPath));
+  }
+
+  async hashAttachment(attachmentUrl: string): Promise<string> {
+    return sha256Of(await this.openAttachment(attachmentUrl));
   }
 }

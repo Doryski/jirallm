@@ -9,6 +9,7 @@ vi.mock('../../lib/config.js', () => ({
     config: { baseUrl: 'https://x', userEmail: 'u@x' },
     apiToken: 'tok',
   })),
+  listOrgs: vi.fn(() => ['solo']),
 }));
 
 const listProjectsMock = vi.fn();
@@ -49,17 +50,30 @@ describe('runProjects', () => {
     expect(listProjectsMock).toHaveBeenCalledWith({ query: 'foo', limit: 25, startAt: 50 });
   });
 
-  it('emits the raw page JSON when --json', async () => {
-    const page = {
+  const rawPage = {
+    values: [{ id: '1', key: 'PROJ', name: 'Proj', avatarUrls: { '48x48': 'https://x/a.png' }, projectTypeKey: 'software' }],
+    startAt: 0,
+    maxResults: 50,
+    isLast: true,
+  };
+
+  it('keeps the pagination envelope and slims values when --json', async () => {
+    listProjectsMock.mockResolvedValue(rawPage);
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runProjects({ org: 'acme', json: true });
+    expect(JSON.parse(writes.join(''))).toEqual({
       values: [{ id: '1', key: 'PROJ', name: 'Proj' }],
       startAt: 0,
       maxResults: 50,
       isLast: true,
-    };
-    listProjectsMock.mockResolvedValue(page);
+    });
+  });
+
+  it('emits the raw page JSON with --raw', async () => {
+    listProjectsMock.mockResolvedValue(rawPage);
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
-    await runProjects({ org: 'acme', json: true });
-    expect(JSON.parse(writes.join(''))).toEqual(page);
+    await runProjects({ org: 'acme', json: true, raw: true });
+    expect(JSON.parse(writes.join(''))).toEqual(rawPage);
   });
 
   it('lists projects human-readably with key+name on TTY', async () => {
@@ -101,5 +115,12 @@ describe('runProjects', () => {
     Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
     await runProjects({ org: 'acme' });
     expect(logs.join('\n')).toContain('No projects found.');
+  });
+
+  it('falls back to the only configured org when -o is omitted', async () => {
+    listProjectsMock.mockResolvedValue({ values: [], startAt: 0, maxResults: 50, isLast: true });
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runProjects({});
+    expect(loadOrgProfileMock).toHaveBeenCalledWith({ org: 'solo' });
   });
 });

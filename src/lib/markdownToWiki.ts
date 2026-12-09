@@ -74,13 +74,68 @@ function convertTable(lines: string[], startIdx: number): { wiki: string; nextId
   return { wiki: out.join('\n'), nextIdx: i };
 }
 
+const LIST_MARKERS = { bullet: '*', ordered: '#' } as const;
+
+const TAB_WIDTH = 4;
+
+type ListMarker = (typeof LIST_MARKERS)[keyof typeof LIST_MARKERS];
+
+type ListLevel = { indent: number; marker: ListMarker };
+
+type ListItem = ListLevel & { content: string };
+
+function measureIndent(whitespace: string): number {
+  return whitespace.replace(/\t/g, ' '.repeat(TAB_WIDTH)).length;
+}
+
+function parseListItem(line: string): ListItem | null {
+  const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(line);
+  if (bullet) return { indent: measureIndent(bullet[1]), marker: LIST_MARKERS.bullet, content: bullet[2] };
+  const ordered = /^(\s*)\d+\.\s+(.*)$/.exec(line);
+  if (ordered) return { indent: measureIndent(ordered[1]), marker: LIST_MARKERS.ordered, content: ordered[2] };
+  return null;
+}
+
+function nextListStack(stack: ListLevel[], item: ListLevel): ListLevel[] {
+  const parents = stack.filter((level) => level.indent < item.indent);
+  return [...parents, { indent: item.indent, marker: item.marker }];
+}
+
+function listPrefix(stack: ListLevel[]): string {
+  return stack.map((level) => level.marker).join('');
+}
+
+function isContinuationLine(line: string, placeholders: Placeholder[]): boolean {
+  const trimmed = line.trim();
+  if (!/^\s+\S/.test(line)) return false;
+  return !placeholders.some((placeholder) => placeholder.token === trimmed);
+}
+
 export function markdownToWiki(input: string): string {
   const { text, placeholders } = placeholderize(input);
   const lines = text.split('\n');
   const out: string[] = [];
+  let listStack: ListLevel[] = [];
+  let lastWasItem = false;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+
+    const item = parseListItem(line);
+    if (item) {
+      listStack = nextListStack(listStack, item);
+      out.push(`${listPrefix(listStack)} ${convertInline(item.content)}`);
+      lastWasItem = true;
+      continue;
+    }
+
+    if (lastWasItem && isContinuationLine(line, placeholders)) {
+      out[out.length - 1] = `${out[out.length - 1]} ${convertInline(line.trim())}`;
+      continue;
+    }
+
+    lastWasItem = false;
+    if (line.trim() !== '') listStack = [];
 
     if (/^\s*\|/.test(line) && lines[i + 1] && isTableSeparator(lines[i + 1])) {
       const result = convertTable(lines, i);
@@ -99,20 +154,6 @@ export function markdownToWiki(input: string): string {
 
     if (/^\s*---+\s*$/.test(line) || /^\s*\*\*\*+\s*$/.test(line)) {
       out.push('----');
-      continue;
-    }
-
-    const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(line);
-    if (bullet) {
-      const depth = Math.floor(bullet[1].length / 2) + 1;
-      out.push(`${'*'.repeat(depth)} ${convertInline(bullet[2])}`);
-      continue;
-    }
-
-    const ordered = /^(\s*)\d+\.\s+(.*)$/.exec(line);
-    if (ordered) {
-      const depth = Math.floor(ordered[1].length / 2) + 1;
-      out.push(`${'#'.repeat(depth)} ${convertInline(ordered[2])}`);
       continue;
     }
 

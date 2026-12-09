@@ -16,8 +16,14 @@ const { loadOrgProfileMock } = vi.hoisted(() => {
   };
   return { loadOrgProfileMock: vi.fn(async (): Promise<OrgProfile> => profile) };
 });
+const { findOrgsByProjectKeyMock, listOrgsMock } = vi.hoisted(() => ({
+  findOrgsByProjectKeyMock: vi.fn((_key: string): string[] => []),
+  listOrgsMock: vi.fn((): string[] => ['acme']),
+}));
 vi.mock('../../lib/config.js', () => ({
   loadOrgProfile: loadOrgProfileMock,
+  findOrgsByProjectKey: findOrgsByProjectKeyMock,
+  listOrgs: listOrgsMock,
 }));
 
 const searchIssuesMock = vi.fn();
@@ -133,7 +139,7 @@ const CATALOG = [
   },
 ] as const;
 
-import { runSearch } from './search.js';
+import { resolveSearchContext, runSearch } from './search.js';
 import {
   parseFieldsFlag,
   resolveFieldSet,
@@ -340,6 +346,11 @@ beforeEach(() => {
   detectEpicLinkFieldIdMock.mockResolvedValue('customfield_10014');
   listFieldsMock.mockReset();
   listFieldsMock.mockResolvedValue([...CATALOG]);
+  loadOrgProfileMock.mockClear();
+  findOrgsByProjectKeyMock.mockReset();
+  findOrgsByProjectKeyMock.mockReturnValue([]);
+  listOrgsMock.mockReset();
+  listOrgsMock.mockReturnValue(['acme']);
 });
 
 afterEach(() => {
@@ -392,6 +403,18 @@ describe('runSearch', () => {
     expect(parsed.issues[1]).toEqual({ key: 'PROJ-2', summary: 'two', status: 'Done' });
     expect(parsed.nextPageToken).toBe('next-token');
     expect(parsed.isLast).toBe(false);
+  });
+
+  it('applies --pick issues[].key to the JSON page', async () => {
+    searchIssuesMock.mockResolvedValue({ issues: SAMPLE_ISSUES, isLast: false, nextPageToken: 'next-token' });
+    expect(await runJsonSearch({ jql: 'x', pick: 'issues[].key' })).toEqual(['PROJ-1', 'PROJ-2']);
+  });
+
+  it('prints a single --pick string raw', async () => {
+    searchIssuesMock.mockResolvedValue({ issues: SAMPLE_ISSUES, isLast: false, nextPageToken: 'next-token' });
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    await runSearch({ jql: 'x', org: 'acme', pick: 'nextPageToken' });
+    expect(writes.join('')).toBe('next-token\n');
   });
 
   it('requests exactly the resolved default field IDs, without ADF-heavy fields', async () => {
@@ -1289,5 +1312,79 @@ describe('runSearch', () => {
     });
     await runSearch({ jql: 'x' });
     expect(logs.join('\n')).toMatch(/More results.*--cursor tok-99/);
+  });
+});
+
+describe('resolveSearchContext', () => {
+  const ownedBy = (owners: Record<string, string[]>) =>
+    findOrgsByProjectKeyMock.mockImplementation((key) => owners[key] ?? []);
+
+  beforeEach(() => {
+    listOrgsMock.mockReturnValue(['acme', 'beta']);
+  });
+
+  it('prefers --org over everything else', () => {
+    ownedBy({ PROJ: ['beta'] });
+    expect(resolveSearchContext({ jql: 'project = PROJ', org: 'acme', project: 'PROJ' }).org).toBe(
+      'acme'
+    );
+  });
+
+  it('resolves the org from -P before the JQL', () => {
+    ownedBy({ PROJ: ['beta'], OTHER: ['acme'] });
+    expect(resolveSearchContext({ jql: 'project = OTHER', project: 'proj' }).org).toBe('beta');
+  });
+
+  it('falls through to the JQL when -P is not configured', () => {
+    ownedBy({ OTHER: ['acme'] });
+    expect(resolveSearchContext({ jql: 'project = OTHER', project: 'NOPE' }).org).toBe('acme');
+  });
+
+  it('resolves the org from project keys in the JQL, including issue keys', () => {
+    ownedBy({ PROJ: ['beta'], DOCS: ['beta'] });
+    expect(resolveSearchContext({ jql: 'project in (PROJ, DOCS) OR key = PROJ-1' }).org).toBe(
+      'beta'
+    );
+  });
+
+  it('never picks an org when the JQL keys span several orgs', () => {
+    ownedBy({ PROJ: ['beta'], DOCS: ['acme'] });
+    expect(() => resolveSearchContext({ jql: 'project in (PROJ, DOCS)' })).toThrow(
+      /Cannot tell which org/
+    );
+  });
+
+  it('falls back to the only configured org', () => {
+    listOrgsMock.mockReturnValue(['solo']);
+    expect(resolveSearchContext({ jql: 'assignee = currentUser()' }).org).toBe('solo');
+  });
+
+  it('quotes the JQL and lists the orgs when nothing resolves', () => {
+    expect(() => resolveSearchContext({ jql: 'assignee = currentUser()' })).toThrow(
+      'JQL "assignee = currentUser()". Configured orgs: acme, beta. Pass --org <name>, or -P <project>'
+    );
+  });
+
+  it('never mentions an issue key prefix', () => {
+    expect(() => resolveSearchContext({ jql: 'x' })).not.toThrow(/issue key prefix/);
+  });
+
+  it('leaves the JQL untouched without -P', () => {
+    expect(resolveSearchContext({ jql: 'project = PROJ', org: 'acme' }).jql).toBe('project = PROJ');
+  });
+
+  it('wraps the JQL with -P and keeps ORDER BY last', () => {
+    expect(
+      resolveSearchContext({ jql: 'status = Open ORDER BY updated DESC', org: 'acme', project: 'PROJ' })
+        .jql
+    ).toBe('project = PROJ AND (status = Open) ORDER BY updated DESC');
+  });
+
+  it('sends the scoped JQL to Jira and loads the resolved org', async () => {
+    ownedBy({ PROJ: ['beta'] });
+    searchIssuesMock.mockResolvedValue({ issues: [], isLast: true });
+    await runJsonSearch({ jql: 'assignee = currentUser()', project: 'PROJ', json: true });
+    expect(loadOrgProfileMock).toHaveBeenCalledWith({ org: 'beta' });
+    expect(searchIssuesMock.mock.calls[0][0]).toBe('project = PROJ AND (assignee = currentUser())');
   });
 });
