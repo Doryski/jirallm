@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-09
+
 ### Added
 
 - `transition <KEY> [status]` takes the status as a positional (`--to` still works; giving both with
@@ -624,6 +626,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   except macOS without Homebrew, where it defaults to no (since setup may
   cascade into a long Homebrew + Xcode CLT install).
 
+[0.17.0]: https://github.com/doryski/jirallm/releases/tag/v0.17.0
 [0.16.0]: https://github.com/doryski/jirallm/releases/tag/v0.16.0
 [0.15.0]: https://github.com/doryski/jirallm/releases/tag/v0.15.0
 [0.14.0]: https://github.com/doryski/jirallm/releases/tag/v0.14.0
